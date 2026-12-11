@@ -266,4 +266,4 @@ The test suite prints actual result dictionaries for three required cases. Run `
 4. **Python Language Scope**: The deterministic AST analyzer is specialized for Python syntax; non-Python files are passed to contextual analysis if submitted.
 5. **Private Repository Authentication**: Non-interactive Git authentication is disabled by design to avoid blocking CLI executions; private repositories require pre-configured SSH keys or credentials in the environment.
 6. **Git Metadata & Pull Requests**: ReviewSentinel reviews repository source code directly; it does not parse pull request diffs, Git blame, commit logs, or GitHub issue threads.
-
+### Need to iterate
