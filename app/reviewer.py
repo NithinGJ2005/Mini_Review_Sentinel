@@ -37,7 +37,8 @@ _DELIMITER_RE = re.compile(
 _CONTROL_AND_BIDI_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
-def collect_python_files(paths: list[str]) -> list[str]:
+def collect_python_files(paths: list[str], extra_excluded_dirs: set[str] | None = None) -> list[str]:
+    excluded = EXCLUDED_DIRS | extra_excluded_dirs if extra_excluded_dirs else EXCLUDED_DIRS
     collected: set[str] = set()
     result: list[str] = []
 
@@ -53,7 +54,7 @@ def collect_python_files(paths: list[str]) -> list[str]:
             continue
 
         if p.is_file():
-            if any(part in EXCLUDED_DIRS for part in p.parts):
+            if any(part in excluded for part in p.parts):
                 continue
             canon = str(p)
             if canon not in collected:
@@ -63,7 +64,7 @@ def collect_python_files(paths: list[str]) -> list[str]:
             for root, dirs, files in os.walk(p, followlinks=False):
                 dirs[:] = [
                     d for d in dirs
-                    if d not in EXCLUDED_DIRS and not d.endswith(".egg-info") and not (Path(root) / d).is_symlink()
+                    if d not in excluded and not d.endswith(".egg-info") and not (Path(root) / d).is_symlink()
                 ]
                 dirs.sort()
                 for file in sorted(files):

@@ -39,6 +39,7 @@ _PLACEHOLDER_SUBSTRINGS = (
     "{{",
 )
 _REPEATED_CHAR_RE = re.compile(r"^(.)\1{5,}$")
+_INLINE_IGNORE_RE = re.compile(r"#\s*sentinel:\s*ignore\s+(.+)$", re.IGNORECASE)
 
 SQL_EXEC_METHODS = {"execute", "executemany", "executescript"}
 SUBPROCESS_SHELL_FUNCS = {"run", "Popen", "call", "check_output", "check_call"}
@@ -328,13 +329,23 @@ def scan_python(file: str, source: str) -> list[Finding]:
     return _scan_python_ast(file, source, tree)
 
 
+def _has_justified_ignore(lines: list[str], line_no: int) -> bool:
+    for idx in (line_no - 1, line_no - 2):
+        if 0 <= idx < len(lines):
+            m = _INLINE_IGNORE_RE.search(lines[idx])
+            if m and len(m.group(1).strip()) >= 5:
+                return True
+    return False
+
+
 def _scan_python_ast(file: str, source: str, tree: ast.AST) -> list[Finding]:
     analyzer = _StaticAnalyzer(file)
     analyzer.visit(tree)
     findings = analyzer.findings
+    lines = source.splitlines()
 
     # Hard-coded secrets: context-aware regex + placeholder filtering.
-    for line_no, line in enumerate(source.splitlines(), start=1):
+    for line_no, line in enumerate(lines, start=1):
         stripped = line.strip()
         if stripped.startswith("#"):
             continue
@@ -358,9 +369,11 @@ def _scan_python_ast(file: str, source: str, tree: ast.AST) -> list[Finding]:
             )
             break
 
-    # De-duplicate same file/line/finding.
+    # De-duplicate same file/line/finding and apply justified inline suppressions.
     unique: dict[tuple[str, int, str], Finding] = {}
     for f in findings:
+        if _has_justified_ignore(lines, f.line):
+            continue
         unique[(f.file, f.line, f.finding)] = f
     return list(unique.values())
 

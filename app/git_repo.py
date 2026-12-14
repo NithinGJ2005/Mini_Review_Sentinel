@@ -252,3 +252,50 @@ def acquire_repository(
             safe_rmtree(temp_dir)
     else:
         yield Path(target), None
+
+
+def get_diff_python_files(repo_dir: Path | str, base_ref: str = "HEAD") -> list[str]:
+    """
+    Returns sorted Python file paths changed relative to base_ref (plus untracked .py files)
+    within a local Git repository. Validates base_ref to prevent option injection.
+    """
+    git_bin = shutil.which("git")
+    if not git_bin:
+        raise GitUnavailableError("Git executable was not found. Install Git and try again.")
+    validated_ref = validate_git_ref(base_ref)
+    root = Path(repo_dir).resolve()
+
+    diff_cmd = [
+        git_bin,
+        "-C", str(root),
+        "diff",
+        "--name-only",
+        "--diff-filter=ACMRTUXB",
+        validated_ref,
+        "--",
+    ]
+    proc = subprocess.run(diff_cmd, capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        raise GitError(f"Unable to compute git diff: {err or f'exit code {proc.returncode}'}")
+
+    untracked_cmd = [
+        git_bin,
+        "-C", str(root),
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "--",
+        "*.py",
+    ]
+    untracked = subprocess.run(untracked_cmd, capture_output=True, text=True, timeout=30)
+
+    candidates: set[str] = set()
+    for output in (proc.stdout, untracked.stdout if untracked.returncode == 0 else ""):
+        for line in (output or "").splitlines():
+            rel = line.strip()
+            if rel.endswith(".py"):
+                full = (root / rel).resolve()
+                if full.is_relative_to(root) and full.is_file() and not full.is_symlink():
+                    candidates.add(str(full))
+    return sorted(candidates)
