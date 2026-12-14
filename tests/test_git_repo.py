@@ -26,23 +26,43 @@ from app.reviewer import ReviewEngine, collect_python_files
 
 
 def base_llm():
-    return {"risk": "LOW", "summary": "Clean.", "needs_context": False, "context_questions": [], "findings": []}
+    return {
+        "risk": "LOW",
+        "summary": "Clean.",
+        "needs_context": False,
+        "context_questions": [],
+        "findings": [],
+    }
 
 
 def create_local_git_repo(tmp_path: Path, files: dict[str, str]) -> Path:
     repo_dir = tmp_path / "source_repo"
     repo_dir.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", str(repo_dir)], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "test@sentinel.local"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "ReviewSentinel"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "config", "user.email", "test@sentinel.local"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "config", "user.name", "ReviewSentinel"],
+        check=True,
+        capture_output=True,
+    )
 
     for rel_path, content in files.items():
         file_path = repo_dir / rel_path
         file_path.parent.mkdir(parents=True, exist_ok=True)
         file_path.write_text(content, encoding="utf-8")
 
-    subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "initial commit"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "add", "."], check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "commit", "-m", "initial commit"],
+        check=True,
+        capture_output=True,
+    )
     return repo_dir
 
 
@@ -151,7 +171,10 @@ def test_clone_failure_short_invalid_url(monkeypatch, capsys):
 
 
 def test_clone_failure_repo_not_found(monkeypatch, capsys):
-    test_args = ["cli.py", "https://github.com/sentinel-nonexistent-org-0000/nonexistent-repo-9999.git"]
+    test_args = [
+        "cli.py",
+        "https://github.com/sentinel-nonexistent-org-0000/nonexistent-repo-9999.git",
+    ]
     monkeypatch.setattr(sys, "argv", test_args)
 
     with pytest.raises(SystemExit) as exc_info:
@@ -165,7 +188,9 @@ def test_clone_failure_repo_not_found(monkeypatch, capsys):
 
 
 def test_git_unavailable_controlled_error(monkeypatch, capsys):
-    monkeypatch.setattr(shutil, "which", lambda cmd: None if cmd == "git" else shutil.which(cmd))
+    monkeypatch.setattr(
+        shutil, "which", lambda cmd: None if cmd == "git" else shutil.which(cmd)
+    )
     test_args = ["cli.py", "https://github.com/user/repo.git"]
     monkeypatch.setattr(sys, "argv", test_args)
 
@@ -250,12 +275,28 @@ def test_branch_ref_checkout(tmp_path):
         {"app/main.py": "x = 1\n"},
     )
     # Create feature branch with a secret
-    subprocess.run(["git", "-C", str(source_repo), "checkout", "-b", "feature"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(source_repo), "checkout", "-b", "feature"],
+        check=True,
+        capture_output=True,
+    )
     mock_key = "".join(["AKIA", "1234567890ABCDEF"])
-    (source_repo / "app" / "secret.py").write_text(f'api_key = "{mock_key}"\n', encoding="utf-8")
-    subprocess.run(["git", "-C", str(source_repo), "add", "."], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(source_repo), "commit", "-m", "add secret on feature branch"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(source_repo), "checkout", "master"], check=True, capture_output=True)
+    (source_repo / "app" / "secret.py").write_text(
+        f'api_key = "{mock_key}"\n', encoding="utf-8"
+    )
+    subprocess.run(
+        ["git", "-C", str(source_repo), "add", "."], check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "-C", str(source_repo), "commit", "-m", "add secret on feature branch"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(source_repo), "checkout", "master"],
+        check=True,
+        capture_output=True,
+    )
 
     file_url = f"file:///{source_repo.resolve().as_posix()}"
     engine = ReviewEngine(MockLLM([base_llm()]), db_path=str(tmp_path / "branch.db"))
@@ -267,7 +308,10 @@ def test_branch_ref_checkout(tmp_path):
         result = engine.review_files(py_files, base_dir=base_dir)
 
     assert result.decision == Decision.REJECTED
-    assert any(f.finding == "Hard-coded secret" and f.file == "app/secret.py" for f in result.findings)
+    assert any(
+        f.finding == "Hard-coded secret" and f.file == "app/secret.py"
+        for f in result.findings
+    )
 
 
 def test_remote_git_repo_cli_human_output(tmp_path, monkeypatch, capsys):
@@ -340,7 +384,10 @@ def test_clone_subprocess_error_classification(tmp_path, monkeypatch):
     monkeypatch.setattr(
         subprocess,
         "run",
-        lambda *args, **kwargs: FakeProcess(128, "fatal: Authentication failed for 'https://github.com/user/private.git'"),
+        lambda *args, **kwargs: FakeProcess(
+            128,
+            "fatal: Authentication failed for 'https://github.com/user/private.git'",
+        ),
     )
     with pytest.raises(GitRepoNotFoundError) as exc_info:
         clone_repository("https://github.com/user/private.git", tmp_path / "dest1")
@@ -350,7 +397,10 @@ def test_clone_subprocess_error_classification(tmp_path, monkeypatch):
     monkeypatch.setattr(
         subprocess,
         "run",
-        lambda *args, **kwargs: FakeProcess(128, "fatal: unable to access 'https://github.com/': Could not resolve host: github.com"),
+        lambda *args, **kwargs: FakeProcess(
+            128,
+            "fatal: unable to access 'https://github.com/': Could not resolve host: github.com",
+        ),
     )
     with pytest.raises(GitRepoNotFoundError) as exc_info:
         clone_repository("https://github.com/user/repo.git", tmp_path / "dest2")
@@ -360,9 +410,10 @@ def test_clone_subprocess_error_classification(tmp_path, monkeypatch):
     monkeypatch.setattr(
         subprocess,
         "run",
-        lambda *args, **kwargs: FakeProcess(128, "fatal: 'bad:repo' is not a valid repository name"),
+        lambda *args, **kwargs: FakeProcess(
+            128, "fatal: 'bad:repo' is not a valid repository name"
+        ),
     )
     with pytest.raises(GitInvalidUrlError) as exc_info:
         clone_repository("https://github.com/bad/repo.git", tmp_path / "dest3")
     assert "invalid repository URL" in str(exc_info.value)
-
