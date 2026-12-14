@@ -22,6 +22,32 @@ from .reporting import format_result
 from .reviewer import ReviewEngine, collect_python_files
 
 
+def _load_dotenv() -> None:
+    """Loads key=value pairs from .env (CWD, project root, or parent) without overriding existing env vars."""
+    repo_root = Path(__file__).resolve().parent.parent
+    candidates = [Path(".env"), repo_root / ".env", repo_root.parent / ".env"]
+    seen: set[Path] = set()
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            content = resolved.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+        break
+
+
 def _should_fail(result: ReviewResult, fail_on: str) -> bool:
     if fail_on == "rejected":
         return result.decision == Decision.REJECTED
@@ -38,6 +64,7 @@ def run_review(
     base_dir: str | None = None,
     cfg: SentinelConfig | None = None,
 ) -> int:
+    _load_dotenv()
     if os.getenv("GOOGLE_API_KEY"):
         try:
             llm = GeminiLLM()
