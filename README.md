@@ -55,14 +55,14 @@ Output
 
 ### Deterministic components
 
-- Git repository acquisition flow (URL recognition, safe shallow cloning, and guaranteed temporary directory cleanup)
-- Python file discovery (recursive walk excluding `.git`, `.venv`, `venv`, `__pycache__`, `.pytest_cache`, `build`, `dist` with deterministic ordering and duplicate prevention)
-- AST analysis (Python AST syntax tree parsing, `eval()`/`exec()` call inspection, SQL interpolation sink detection)
+- Git repository acquisition flow (URL and `--ref` option-injection validation, `protocol.ext.allow=never`, `--no-recurse-submodules`, safe shallow cloning, and guaranteed temporary directory cleanup)
+- Python file discovery (recursive walk excluding `.git`, `.venv`, `venv`, `__pycache__`, `.pytest_cache`, `build`, `dist`, and symlinks, with deterministic ordering, duplicate prevention, and configurable size/count limits)
+- AST analysis (single-pass, scope-aware Python AST inspection for `eval()`/`exec()`, multi-step and `+=` SQL interpolation sinks, command injection via `os.system`/`os.popen`/`subprocess(..., shell=True)`, unsafe `pickle`/`marshal`/`yaml.load` deserialization, and `tempfile.mktemp()`)
 - Decision policy (`resolve()` rule enforcing deterministic HIGH authority)
-- Delimiter escaping for prompt-injection defense (`<UNTRUSTED_SOURCE>`)
-- Bounded retry and termination state machine (`MAX_ITERATIONS = 2` with question deduplication)
-- Caching (SQLite idempotency cache based on SHA-256 over repository-relative file paths and source bytes)
-- LLM JSON schema extraction and validation
+- Prompt-injection defense (case-insensitive delimiter escaping for `<UNTRUSTED_SOURCE>`, `SOURCE_BUNDLE_*`, and `ADDITIONAL_CONTEXT_*`, control/bidi character stripping, and `system_instruction` separation)
+- Bounded retry and termination state machine (`MAX_ITERATIONS = 2` with question deduplication and deduplicated context slicing)
+- Caching (SQLite WAL-mode idempotency cache based on full SHA-256 over analyzer/prompt version, LLM identity, config, repository-relative paths, and source bytes, plus per-file deterministic static caching)
+- LLM JSON schema extraction and validation (strict field/severity/line/confidence validation, plus filtering findings against submitted files and line bounds)
 
 ### Probabilistic component
 
@@ -127,7 +127,7 @@ The engine catches provider exceptions and timeouts, falling back to determinist
 Syntax errors and `UnicodeDecodeError` (non-UTF-8 / binary files) are caught and recorded as notes rather than crashing the pipeline.
 
 ### Repeated execution
-All reviewed file contents and paths are hashed with SHA-256 into a 16-character `review_id` cached in SQLite. Repeated requests return cached results immediately without redundant LLM calls.
+All reviewed file contents, repository-relative paths, analyzer/prompt version, LLM identity, and configuration are hashed with SHA-256 into `review_id` and cached in SQLite (WAL mode) with automatic recovery from corrupt cache rows. Repeated requests return cached results immediately without redundant LLM calls, and unchanged files reuse per-file static analysis results.
 
 ## Hidden Cases Considered (Section 10)
 
@@ -191,6 +191,38 @@ python -m app.cli https://github.com/user/repository.git --ref main
 
 # Output machine-readable JSON
 python -m app.cli --json examples/payments.py
+
+# Output SARIF 2.1.0 or Markdown reports
+python -m app.cli . --format sarif
+python -m app.cli . --format markdown
+
+# Review only changed Python files vs HEAD (or a base branch/ref)
+python -m app.cli . --diff
+python -m app.cli . --diff main
+
+# CI/CD failure exit code (exit 1 when threshold is met)
+python -m app.cli . --fail-on rejected
+
+# Use a TOML configuration file (.reviewsentinel.toml or pyproject.toml [tool.reviewsentinel])
+python -m app.cli . --config .reviewsentinel.toml
+```
+
+### Configuration & Inline Suppressions
+
+Optional `.reviewsentinel.toml` (or `[tool.reviewsentinel]` in `pyproject.toml`):
+
+```toml
+exclude_dirs = ["vendor", "migrations"]
+max_file_bytes = 1048576
+max_total_bytes = 10485760
+max_files = 1000
+fail_on = "rejected"
+```
+
+Static findings can be suppressed inline only with an explicit justification (>= 5 characters):
+
+```python
+path = tempfile.mktemp()  # sentinel: ignore legacy path-only test fixture
 ```
 
 When a remote Git URL is provided, ReviewSentinel:
@@ -260,9 +292,9 @@ The test suite prints actual result dictionaries for three required cases. Run `
 
 ## Known limitations
 
-1. **Intra-File 1-Hop Dataflow**: Deterministic SQL injection analysis tracks variable assignments within the same file (1-hop assignment). It does not perform whole-program cross-module taint tracking (e.g., dynamic queries constructed in a separate utility module and imported).
-2. **High-Confidence Secret Patterns**: Secret detection focuses on explicit token formats (AWS keys, high-entropy token assignments) and suppresses standard test placeholders; it does not scan git commit history or perform global Shannon entropy estimation.
+1. **Intraprocedural Dataflow**: Deterministic SQL and command injection analysis tracks multi-step variable assignments within the same function/scope. It does not perform whole-program cross-module taint tracking (e.g., dynamic queries constructed in a separate utility module and imported).
+2. **High-Confidence Secret Patterns**: Secret detection focuses on explicit token formats (AWS/Google keys, GitHub/Slack tokens, private keys, DB URIs, and secret assignments) and suppresses standard/template/masked placeholders; it does not scan git commit history or perform global Shannon entropy estimation.
 3. **Local Context Bounds**: Agentic context retrieval extracts identifier-relevant slices from within the submitted review files; it is a bounded local slice retriever rather than a repository-wide vector embedding RAG engine.
 4. **Python Language Scope**: The deterministic AST analyzer is specialized for Python syntax; non-Python files are passed to contextual analysis if submitted.
 5. **Private Repository Authentication**: Non-interactive Git authentication is disabled by design to avoid blocking CLI executions; private repositories require pre-configured SSH keys or credentials in the environment.
-6. **Git Metadata & Pull Requests**: ReviewSentinel reviews repository source code directly; it does not parse pull request diffs, Git blame, commit logs, or GitHub issue threads.
+6. **Pull Request Hosting APIs**: `--diff` supports reviewing changed files in local Git repositories, and `--format sarif`/`markdown` generate CI-ready reports, without directly posting comments to GitHub/GitLab APIs.
