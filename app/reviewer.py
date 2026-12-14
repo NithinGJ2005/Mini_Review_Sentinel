@@ -13,6 +13,9 @@ from .models import Decision, Finding, ReviewResult, Severity
 from .static_analysis import scan_file
 
 MAX_ITERATIONS = 2
+DEFAULT_MAX_FILE_BYTES = 1_048_576  # 1 MiB per file
+DEFAULT_MAX_TOTAL_BYTES = 10_485_760  # 10 MiB total review input
+DEFAULT_MAX_FILES = 1000
 EXCLUDED_DIRS = {
     ".git",
     ".venv",
@@ -24,6 +27,12 @@ EXCLUDED_DIRS = {
     "build",
     "dist",
 }
+
+_DELIMITER_RE = re.compile(
+    r"(</?UNTRUSTED_SOURCE>|SOURCE_BUNDLE_(?:BEGIN|END)|ADDITIONAL_CONTEXT_(?:BEGIN|END))",
+    re.IGNORECASE,
+)
+_CONTROL_AND_BIDI_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
 def collect_python_files(paths: list[str]) -> list[str]:
@@ -38,6 +47,9 @@ def collect_python_files(paths: list[str]) -> list[str]:
                 result.append(path_str)
             continue
 
+        if p.is_symlink():
+            continue
+
         if p.is_file():
             if any(part in EXCLUDED_DIRS for part in p.parts):
                 continue
@@ -46,12 +58,18 @@ def collect_python_files(paths: list[str]) -> list[str]:
                 collected.add(canon)
                 result.append(canon)
         elif p.is_dir():
-            for root, dirs, files in os.walk(p):
-                dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS and not d.endswith(".egg-info")]
+            for root, dirs, files in os.walk(p, followlinks=False):
+                dirs[:] = [
+                    d for d in dirs
+                    if d not in EXCLUDED_DIRS and not d.endswith(".egg-info") and not (Path(root) / d).is_symlink()
+                ]
                 dirs.sort()
                 for file in sorted(files):
                     if file.endswith(".py"):
-                        fpath = str(Path(root) / file)
+                        fpath_obj = Path(root) / file
+                        if fpath_obj.is_symlink():
+                            continue
+                        fpath = str(fpath_obj)
                         if fpath not in collected:
                             collected.add(fpath)
                             result.append(fpath)
@@ -77,12 +95,21 @@ def extract_context_keywords(question: str) -> set[str]:
     return keywords
 
 
+def _escape_delimiter(match: re.Match[str]) -> str:
+    token = match.group(0)
+    if token.startswith("<"):
+        return "<\\" + token[1:]
+    idx = token.rfind("_")
+    return token[:idx] + "_\\" + token[idx + 1 :]
+
+
 def sanitize_source_for_prompt(source: str) -> str:
-    sanitized = source.replace("</UNTRUSTED_SOURCE>", "<\\/UNTRUSTED_SOURCE>")
-    sanitized = sanitized.replace("<UNTRUSTED_SOURCE>", "<\\UNTRUSTED_SOURCE>")
-    sanitized = sanitized.replace("SOURCE_BUNDLE_END", "SOURCE_BUNDLE_\\END")
-    sanitized = sanitized.replace("ADDITIONAL_CONTEXT_END", "ADDITIONAL_CONTEXT_\\END")
-    return sanitized
+    cleaned = _CONTROL_AND_BIDI_RE.sub("", source)
+    return _DELIMITER_RE.sub(_escape_delimiter, cleaned)
+
+
+def _sanitize_label(label: str) -> str:
+    return _CONTROL_AND_BIDI_RE.sub("", label).replace("\n", " ").replace("\r", " ")
 
 
 class ReviewEngine:
@@ -186,17 +213,59 @@ class ReviewEngine:
         static_findings: list[Finding] = []
         analysis_notes: list[str] = []
         source_parts: list[str] = []
+        submitted_files: dict[str, int] = {}
+        basename_map: dict[str, str] = {}
+        ambiguous_basenames: set[str] = set()
+        total_bytes = 0
+
+        if len(files) > DEFAULT_MAX_FILES:
+            analysis_notes.append(f"File count ({len(files)}) exceeded limit ({DEFAULT_MAX_FILES}); truncated.")
+            files = files[:DEFAULT_MAX_FILES]
+
         for file in files:
             rel_file = to_rel(file)
             p = Path(file)
+            if base_path:
+                try:
+                    resolved = p.resolve()
+                    if not resolved.is_relative_to(base_path):
+                        analysis_notes.append(f"Static analysis skipped {rel_file}: Path escapes repository root")
+                        continue
+                except OSError as exc:
+                    analysis_notes.append(f"Static analysis skipped {rel_file}: {exc}")
+                    continue
+            if p.is_symlink():
+                analysis_notes.append(f"Static analysis skipped {rel_file}: Symbolic links are not analyzed")
+                continue
             if not p.is_file():
                 analysis_notes.append(f"Static analysis skipped {rel_file}: File not found or not a regular file")
+                continue
+            try:
+                file_size = p.stat().st_size
+            except OSError as exc:
+                analysis_notes.append(f"Static analysis skipped {rel_file}: {exc}")
+                continue
+            if file_size > DEFAULT_MAX_FILE_BYTES:
+                analysis_notes.append(f"Static analysis skipped {rel_file}: File size ({file_size} bytes) exceeds limit ({DEFAULT_MAX_FILE_BYTES})")
+                continue
+            if total_bytes + file_size > DEFAULT_MAX_TOTAL_BYTES:
+                analysis_notes.append(f"Static analysis skipped {rel_file}: Total review size limit ({DEFAULT_MAX_TOTAL_BYTES} bytes) reached")
                 continue
             try:
                 source = p.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as exc:
                 analysis_notes.append(f"Static analysis skipped {rel_file}: {exc}")
                 continue
+
+            total_bytes += file_size
+            line_count = max(1, len(source.splitlines()))
+            submitted_files[rel_file] = line_count
+            bname = Path(rel_file).name
+            if bname in basename_map and basename_map[bname] != rel_file:
+                ambiguous_basenames.add(bname)
+            else:
+                basename_map[bname] = rel_file
+
             findings, error = scan_file(file)
             if base_path:
                 findings = [
@@ -217,7 +286,38 @@ class ReviewEngine:
             if error:
                 analysis_notes.append(error.replace(str(p), rel_file))
             safe_source = sanitize_source_for_prompt(source)
-            source_parts.append(f"FILE: {rel_file}\n<UNTRUSTED_SOURCE>\n{safe_source}\n</UNTRUSTED_SOURCE>")
+            safe_label = _sanitize_label(rel_file)
+            source_parts.append(f"FILE: {safe_label}\n<UNTRUSTED_SOURCE>\n{safe_source}\n</UNTRUSTED_SOURCE>")
+
+        def _validate_llm_findings(raw_findings: list[Finding]) -> list[Finding]:
+            validated: list[Finding] = []
+            for f in raw_findings:
+                candidate = to_rel(f.file)
+                if candidate not in submitted_files:
+                    bname = Path(candidate).name
+                    if bname in basename_map and bname not in ambiguous_basenames:
+                        candidate = basename_map[bname]
+                    else:
+                        analysis_notes.append(f"Ignored LLM finding for unsubmitted file '{f.file}'.")
+                        continue
+                max_line = submitted_files[candidate]
+                if f.line > max_line:
+                    analysis_notes.append(f"Ignored LLM finding at {candidate}:{f.line} (exceeds {max_line} lines).")
+                    continue
+                validated.append(
+                    Finding(
+                        file=candidate,
+                        line=f.line,
+                        finding=f.finding,
+                        severity=f.severity,
+                        evidence=f.evidence,
+                        recommendation=f.recommendation,
+                        source=f.source,
+                        confidence=f.confidence,
+                        decision=f.decision,
+                    )
+                )
+            return validated
 
         bundle = "\n\n".join(source_parts)
         llm_findings: list[Finding] = []
@@ -231,22 +331,7 @@ class ReviewEngine:
             iterations += 1
             try:
                 review = self.llm.review(bundle, additional_context=context)
-                llm_findings = review.findings
-                if base_path:
-                    llm_findings = [
-                        Finding(
-                            file=to_rel(f.file),
-                            line=f.line,
-                            finding=f.finding,
-                            severity=f.severity,
-                            evidence=f.evidence,
-                            recommendation=f.recommendation,
-                            source=f.source,
-                            confidence=f.confidence,
-                            decision=f.decision,
-                        )
-                        for f in llm_findings
-                    ]
+                llm_findings = _validate_llm_findings(review.findings)
                 if review.needs_context and iterations < MAX_ITERATIONS:
                     question_key = "|".join(review.context_questions)
                     if question_key in seen_context_requests:

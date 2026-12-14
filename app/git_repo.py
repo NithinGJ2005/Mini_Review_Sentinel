@@ -123,6 +123,16 @@ def safe_rmtree(path: Path | str) -> None:
         shutil.rmtree(target, ignore_errors=True)
 
 
+def validate_git_ref(ref: str) -> str:
+    """Validates a Git branch, tag, or ref name to prevent option injection."""
+    cleaned = ref.strip()
+    if not cleaned or cleaned.startswith("-"):
+        raise GitInvalidUrlError("Unable to clone repository: invalid branch or ref.")
+    if any(c in cleaned for c in "\0\r\n\t ") or ".." in cleaned:
+        raise GitInvalidUrlError("Unable to clone repository: invalid branch or ref.")
+    return cleaned
+
+
 def clone_repository(
     url: str,
     dest_dir: Path | str,
@@ -138,6 +148,7 @@ def clone_repository(
         raise GitUnavailableError("Git executable was not found. Install Git and try again.")
 
     validate_git_url(url)
+    validated_ref = validate_git_ref(ref) if ref is not None else None
 
     dest_path = Path(dest_dir)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -150,21 +161,24 @@ def clone_repository(
 
     # Assemble clone command:
     # - Disable hooks via core.hooksPath=""
-    # - Disable LFS filter processes
+    # - Disable ext:: protocol and LFS filter processes
+    # - Disable submodule recursion
     # - Shallow clone (--depth 1) for speed and safety
     cmd = [
         git_bin,
         "-c", "core.hooksPath=",
+        "-c", "protocol.ext.allow=never",
         "-c", "filter.lfs.smudge=",
         "-c", "filter.lfs.clean=",
         "-c", "filter.lfs.process=",
         "-c", "filter.lfs.required=false",
         "clone",
         "--depth", "1",
+        "--no-recurse-submodules",
     ]
-    if ref:
-        cmd.extend(["--branch", ref])
-    cmd.extend([url, str(dest_path)])
+    if validated_ref:
+        cmd.extend(["--branch", validated_ref])
+    cmd.extend(["--", url.strip(), str(dest_path)])
 
     try:
         proc = subprocess.run(

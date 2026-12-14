@@ -61,11 +61,15 @@ class MockLLM(LLMClient):
 
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+MAX_LLM_FINDINGS = 50
+MAX_CONTEXT_QUESTIONS = 5
+MAX_TEXT_LEN = 2000
 
 
 class GeminiLLM(LLMClient):
-    def __init__(self, model: str | None = None):
+    def __init__(self, model: str | None = None, timeout_seconds: float = 30.0):
         self.model_name = model or os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+        self.timeout_seconds = timeout_seconds
         try:
             import google.generativeai as genai
         except ImportError as exc:
@@ -74,27 +78,51 @@ class GeminiLLM(LLMClient):
         if not key:
             raise RuntimeError("GOOGLE_API_KEY is not configured")
         genai.configure(api_key=key)
-        self.model = genai.GenerativeModel(self.model_name)
+        try:
+            self.model = genai.GenerativeModel(self.model_name, system_instruction=SYSTEM_PROMPT)
+            self._has_system_instruction = True
+        except TypeError:
+            self.model = genai.GenerativeModel(self.model_name)
+            self._has_system_instruction = False
 
     def review(self, source_bundle: str, additional_context: str = "") -> LLMReview:
-        prompt = (
-            SYSTEM_PROMPT
-            + "\n\nSOURCE_BUNDLE_BEGIN\n"
-            + source_bundle
-            + "\nSOURCE_BUNDLE_END\n"
-            + ("ADDITIONAL_CONTEXT_BEGIN\n" + additional_context + "\nADDITIONAL_CONTEXT_END\n" if additional_context else "")
-        )
+        parts: list[str] = []
+        if not self._has_system_instruction:
+            parts.append(SYSTEM_PROMPT)
+        parts.append("SOURCE_BUNDLE_BEGIN\n" + source_bundle + "\nSOURCE_BUNDLE_END")
+        if additional_context:
+            parts.append("ADDITIONAL_CONTEXT_BEGIN\n" + additional_context + "\nADDITIONAL_CONTEXT_END")
+        prompt = "\n\n".join(parts)
+
         gen_config: dict[str, Any] = {"temperature": 0.0, "max_output_tokens": 1200}
+        req_opts = {"timeout": self.timeout_seconds}
         try:
             gen_config["response_mime_type"] = "application/json"
-            response = self.model.generate_content(prompt, generation_config=gen_config)
+            response = self.model.generate_content(prompt, generation_config=gen_config, request_options=req_opts)
         except Exception:
             gen_config.pop("response_mime_type", None)
-            response = self.model.generate_content(prompt, generation_config=gen_config)
-        return parse_llm_payload(response.text)
+            response = self.model.generate_content(prompt, generation_config=gen_config, request_options=req_opts)
+        raw_text = getattr(response, "text", None) or ""
+        if not raw_text.strip():
+            raise ValueError("Empty response from Gemini")
+        return parse_llm_payload(raw_text)
+
+
+def _parse_severity(value: Any, default: str | None = None) -> Severity:
+    if value is None and default is not None:
+        return Severity(default)
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid severity: {value!r}")
+    normalized = value.strip().upper()
+    try:
+        return Severity(normalized)
+    except ValueError as exc:
+        raise ValueError(f"Invalid severity: {value!r}") from exc
 
 
 def parse_llm_payload(raw: str) -> LLMReview:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Empty LLM response")
     text = raw.strip()
     data: Any = None
 
@@ -126,28 +154,67 @@ def parse_llm_payload(raw: str) -> LLMReview:
     if not isinstance(data, dict):
         raise ValueError("Malformed LLM JSON")
 
-    risk = Severity(str(data.get("risk", "MEDIUM")).upper())
+    risk = _parse_severity(data.get("risk", "MEDIUM"))
+    raw_findings = data.get("findings", [])
+    if not isinstance(raw_findings, list):
+        raise ValueError("Findings must be a list")
+
     findings: list[Finding] = []
-    for item in data.get("findings", []):
+    seen_keys: set[tuple[str, int, str]] = set()
+    for item in raw_findings[:MAX_LLM_FINDINGS]:
         if not isinstance(item, dict):
             raise ValueError("Finding must be an object")
+        for req in ("file", "line", "finding", "evidence", "recommendation"):
+            if req not in item:
+                raise ValueError(f"Missing required field: {req}")
+
+        file_val = str(item["file"]).strip()
+        finding_val = str(item["finding"]).strip()[:200]
+        evidence_val = str(item["evidence"]).strip()[:MAX_TEXT_LEN]
+        rec_val = str(item["recommendation"]).strip()[:MAX_TEXT_LEN]
+        if not file_val or not finding_val or not evidence_val or not rec_val:
+            raise ValueError("Finding fields must be non-empty")
+
+        try:
+            line_val = int(item["line"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid line number: {item['line']!r}") from exc
+        if line_val < 1:
+            raise ValueError(f"Line number must be >= 1: {line_val}")
+
+        sev = _parse_severity(item.get("severity", "MEDIUM"))
+        try:
+            conf = float(item.get("confidence", 0.5))
+        except (TypeError, ValueError):
+            conf = 0.5
+        conf = max(0.0, min(1.0, conf))
+
+        dedup_key = (file_val, line_val, finding_val.lower())
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
         findings.append(
             Finding(
-                file=str(item["file"]),
-                line=int(item["line"]),
-                finding=str(item["finding"]),
-                severity=Severity(str(item.get("severity", "MEDIUM")).upper()),
-                evidence=str(item["evidence"]),
-                recommendation=str(item["recommendation"]),
+                file=file_val,
+                line=line_val,
+                finding=finding_val,
+                severity=sev,
+                evidence=evidence_val,
+                recommendation=rec_val,
                 source="llm",
-                confidence=float(item.get("confidence", 0.5)),
+                confidence=conf,
             )
         )
+
+    raw_questions = data.get("context_questions", [])
+    questions = [str(x).strip()[:300] for x in raw_questions[:MAX_CONTEXT_QUESTIONS] if str(x).strip()] if isinstance(raw_questions, list) else []
+
     return LLMReview(
         risk=risk,
         findings=findings,
         needs_context=bool(data.get("needs_context", False)),
-        context_questions=[str(x) for x in data.get("context_questions", [])],
-        summary=str(data.get("summary", "")),
+        context_questions=questions,
+        summary=str(data.get("summary", ""))[:MAX_TEXT_LEN],
         raw=raw,
     )
