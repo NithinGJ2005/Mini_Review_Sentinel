@@ -24,6 +24,8 @@ from .reviewer import ReviewEngine, collect_python_files
 
 def _load_dotenv() -> None:
     """Loads key=value pairs from .env (CWD, project root, or parent) without overriding existing env vars."""
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return
     repo_root = Path(__file__).resolve().parent.parent
     candidates = [Path(".env"), repo_root / ".env", repo_root.parent / ".env"]
     seen: set[Path] = set()

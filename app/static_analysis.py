@@ -107,6 +107,37 @@ class _StaticAnalyzer(ast.NodeVisitor):
             return self._resolve_expr(target_node, target_line, depth + 1)
         return target_node, target_line
 
+    def _is_safe_placeholder_expr(self, node: ast.AST, depth: int = 0) -> bool:
+        """Returns True only for provably safe SQL placeholder builders like ','.join('?' for _ in x)."""
+        resolved, _ = self._resolve_expr(node, 0, depth)
+        if not (
+            isinstance(resolved, ast.Call)
+            and isinstance(resolved.func, ast.Attribute)
+            and resolved.func.attr == "join"
+            and len(resolved.args) == 1
+        ):
+            return False
+        sep = resolved.func.value
+        if not (isinstance(sep, ast.Constant) and isinstance(sep.value, str) and sep.value.strip() == ","):
+            return False
+
+        arg = resolved.args[0]
+        # Pattern 1: ",".join("?" for _ in items) or ",".join(["?" for _ in items])
+        if isinstance(arg, (ast.GeneratorExp, ast.ListComp)):
+            elt = arg.elt
+            return isinstance(elt, ast.Constant) and elt.value in {"?", "%s"}
+        # Pattern 2: ",".join(["?"] * len(items))
+        if isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Mult):
+            for side in (arg.left, arg.right):
+                if (
+                    isinstance(side, ast.List)
+                    and len(side.elts) == 1
+                    and isinstance(side.elts[0], ast.Constant)
+                    and side.elts[0].value in {"?", "%s"}
+                ):
+                    return True
+        return False
+
     def _is_static_expr(self, node: ast.AST, depth: int = 0) -> bool:
         if depth >= 5:
             return False
@@ -186,9 +217,11 @@ class _StaticAnalyzer(ast.NodeVisitor):
 
         unsafe = False
         evidence = ""
-        if isinstance(query_node, ast.JoinedStr) and any(isinstance(v, ast.FormattedValue) for v in query_node.values):
-            unsafe = True
-            evidence = "The SQL query is an f-string containing interpolated expressions before execute()."
+        if isinstance(query_node, ast.JoinedStr):
+            interpolations = [v for v in query_node.values if isinstance(v, ast.FormattedValue)]
+            if any(not self._is_safe_placeholder_expr(v.value) for v in interpolations):
+                unsafe = True
+                evidence = "The SQL query is an f-string containing interpolated expressions before execute()."
         elif isinstance(query_node, ast.BinOp) and isinstance(query_node.op, ast.Add) and not self._is_static_expr(query_node):
             unsafe = True
             evidence = "The SQL query is built by concatenating expressions before execute()."
