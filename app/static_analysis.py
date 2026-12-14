@@ -330,11 +330,14 @@ def scan_python(file: str, source: str) -> list[Finding]:
 
 
 def _has_justified_ignore(lines: list[str], line_no: int) -> bool:
-    for idx in (line_no - 1, line_no - 2):
-        if 0 <= idx < len(lines):
-            m = _INLINE_IGNORE_RE.search(lines[idx])
-            if m and len(m.group(1).strip()) >= 5:
-                return True
+    if 0 <= line_no - 1 < len(lines):
+        m = _INLINE_IGNORE_RE.search(lines[line_no - 1])
+        if m and len(m.group(1).strip()) >= 5:
+            return True
+    if 0 <= line_no - 2 < len(lines) and lines[line_no - 2].lstrip().startswith("#"):
+        m = _INLINE_IGNORE_RE.search(lines[line_no - 2])
+        if m and len(m.group(1).strip()) >= 5:
+            return True
     return False
 
 
