@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import os
 from pathlib import Path
 import sys
+import tempfile
 
 from .config import SentinelConfig, load_config
 from .git_repo import (
@@ -19,7 +21,45 @@ from .git_repo import (
 from .llm import GeminiLLM, UnavailableLLM
 from .models import Decision, ReviewResult, Severity
 from .reporting import format_result
+from .reporting_pdf import to_pdf_bytes
 from .reviewer import ReviewEngine, collect_python_files
+
+_EXT_FORMAT_MAP = {
+    ".pdf": "pdf",
+    ".html": "html",
+    ".htm": "html",
+    ".md": "markdown",
+    ".sarif": "sarif",
+    ".json": "json",
+    ".txt": "text",
+}
+
+
+def _infer_format(out_path: str, explicit_fmt: str | None) -> str:
+    ext = Path(out_path).suffix.lower()
+    inferred = _EXT_FORMAT_MAP.get(ext)
+    if explicit_fmt:
+        if inferred and inferred != explicit_fmt:
+            print(f"Warning: --format {explicit_fmt} differs from {out_path} extension; using {explicit_fmt}.", file=sys.stderr)
+        return explicit_fmt
+    return inferred or "text"
+
+
+def _write_atomic(dest: Path, data: bytes) -> None:
+    if dest.exists() and dest.is_symlink():
+        raise OSError(f"Refusing to overwrite symlink output target: {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".sentinel_tmp_", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp_name, dest)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _load_dotenv() -> None:
@@ -84,8 +124,36 @@ def run_review(
         max_files=active_cfg.max_files,
     )
     result = engine.review_files(py_files, base_dir=base_dir)
-    fmt = "json" if getattr(args, "json", False) else getattr(args, "format", "text")
-    print(format_result(result, fmt))
+    target_label = getattr(args, "files", ["local"])[0] if getattr(args, "files", None) else "local"
+    outputs: list[str] = getattr(args, "output", None) or []
+    explicit_fmt: str | None = "json" if getattr(args, "json", False) else getattr(args, "format", None)
+
+    if outputs:
+        for out_str in outputs:
+            fmt = _infer_format(out_str, explicit_fmt)
+            dest = Path(out_str)
+            try:
+                if fmt == "pdf":
+                    payload_bytes = to_pdf_bytes(result, target_label=target_label)
+                else:
+                    payload_bytes = format_result(result, fmt, target_label=target_label).encode("utf-8")
+                _write_atomic(dest, payload_bytes)
+            except (OSError, RuntimeError) as exc:
+                print(f"Error writing report '{out_str}': {exc}", file=sys.stderr)
+                return 2
+            counts = Counter(f.severity.value for f in result.findings)
+            print(
+                f"Mini ReviewSentinel | Target: {target_label} ({len(py_files)} files) | Review ID: {result.review_id[:12]}\n"
+                f"Decision: {result.decision.value} | Static: {result.static_risk.value} | LLM: {result.llm_risk.value} | "
+                f"Findings: {counts.get('HIGH', 0)} HIGH, {counts.get('MEDIUM', 0)} MEDIUM, {counts.get('LOW', 0)} LOW\n"
+                f"Report written: {dest} ({fmt}, {len(payload_bytes) / 1024:.1f} KB)"
+            )
+    else:
+        fmt = explicit_fmt or "text"
+        if fmt == "pdf":
+            print("Error: --format pdf requires --output <path.pdf>.", file=sys.stderr)
+            return 2
+        print(format_result(result, fmt, target_label=target_label))
 
     fail_on = getattr(args, "fail_on", None) or active_cfg.fail_on
     return 1 if _should_fail(result, fail_on) else 0
@@ -118,7 +186,8 @@ Examples:
     parser.add_argument("--ref", "--branch", default=None, help="Optional branch, tag, or ref to checkout after cloning")
     parser.add_argument("--db", default="review_history.db")
     parser.add_argument("--json", action="store_true", help="Output JSON (alias for --format json)")
-    parser.add_argument("--format", choices=["text", "json", "sarif", "markdown"], default="text", help="Output format")
+    parser.add_argument("--format", choices=["text", "json", "sarif", "markdown", "html", "pdf"], default=None, help="Output format")
+    parser.add_argument("-o", "--output", action="append", default=None, metavar="PATH", help="Write report to file (repeatable; infers format from extension)")
     parser.add_argument("--diff", nargs="?", const="HEAD", default=None, metavar="BASE_REF", help="Review only changed Python files vs BASE_REF (default: HEAD)")
     parser.add_argument("--fail-on", choices=["none", "rejected", "high", "medium"], default=None, help="Exit with code 1 when threshold is met")
     parser.add_argument("--config", default=None, help="Path to .reviewsentinel.toml or pyproject.toml")
