@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -100,12 +101,13 @@ class GeminiLLM(LLMClient):
             self._has_system_instruction = False
 
     def review(self, source_bundle: str, additional_context: str = "") -> LLMReview:
+        nonce = secrets.token_hex(6)
         parts: list[str] = []
         if not self._has_system_instruction:
             parts.append(SYSTEM_PROMPT)
-        parts.append("SOURCE_BUNDLE_BEGIN\n" + source_bundle + "\nSOURCE_BUNDLE_END")
+        parts.append(f"SOURCE_BUNDLE_{nonce}_BEGIN\n{source_bundle}\nSOURCE_BUNDLE_{nonce}_END")
         if additional_context:
-            parts.append("ADDITIONAL_CONTEXT_BEGIN\n" + additional_context + "\nADDITIONAL_CONTEXT_END")
+            parts.append(f"ADDITIONAL_CONTEXT_{nonce}_BEGIN\n{additional_context}\nADDITIONAL_CONTEXT_{nonce}_END")
         prompt = "\n\n".join(parts)
 
         if self._use_ga_sdk:

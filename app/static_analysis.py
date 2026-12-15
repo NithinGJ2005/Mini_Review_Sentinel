@@ -39,7 +39,20 @@ _PLACEHOLDER_SUBSTRINGS = (
     "{{",
 )
 _REPEATED_CHAR_RE = re.compile(r"^(.)\1{5,}$")
-_INLINE_IGNORE_RE = re.compile(r"#\s*sentinel:\s*ignore\s+(.+)$", re.IGNORECASE)
+_INLINE_IGNORE_RE = re.compile(r"#\s*sentinel:\s*ignore(?:\[([^\]]+)\])?\s+(.+)$", re.IGNORECASE)
+_RULE_TAG_MATCHERS = {
+    "sqli": ("sql injection",),
+    "eval": ("dangerous use of eval",),
+    "exec": ("dangerous use of exec",),
+    "cmd": ("command injection",),
+    "deser": ("unsafe deserialization", "unsafe yaml deserialization"),
+    "mktemp": ("insecure temporary file",),
+    "secret": ("hard-coded secret",),
+    "tls": ("disabled tls verification",),
+    "tarslip": ("tar slip",),
+    "ssti": ("template injection", "disabled template autoescape"),
+    "trojan": ("trojan source",),
+}
 
 SQL_EXEC_METHODS = {"execute", "executemany", "executescript"}
 SUBPROCESS_SHELL_FUNCS = {"run", "Popen", "call", "check_output", "check_call"}
@@ -586,14 +599,30 @@ def scan_python(file: str, source: str) -> list[Finding]:
     return _scan_python_ast(file, source, tree)
 
 
-def _has_justified_ignore(lines: list[str], line_no: int) -> bool:
+def _rule_matches_tag(finding_name: str, tags_raw: str | None) -> bool:
+    if not tags_raw:
+        return True
+    fname = finding_name.lower()
+    for raw_tag in tags_raw.split(","):
+        tag = raw_tag.strip().lower()
+        if not tag:
+            continue
+        if tag in fname:
+            return True
+        for prefix in _RULE_TAG_MATCHERS.get(tag, ()):
+            if prefix in fname:
+                return True
+    return False
+
+
+def _has_justified_ignore(lines: list[str], line_no: int, finding_name: str) -> bool:
     if 0 <= line_no - 1 < len(lines):
         m = _INLINE_IGNORE_RE.search(lines[line_no - 1])
-        if m and len(m.group(1).strip()) >= 5:
+        if m and len(m.group(2).strip()) >= 5 and _rule_matches_tag(finding_name, m.group(1)):
             return True
     if 0 <= line_no - 2 < len(lines) and lines[line_no - 2].lstrip().startswith("#"):
         m = _INLINE_IGNORE_RE.search(lines[line_no - 2])
-        if m and len(m.group(1).strip()) >= 5:
+        if m and len(m.group(2).strip()) >= 5 and _rule_matches_tag(finding_name, m.group(1)):
             return True
     return False
 
@@ -644,7 +673,7 @@ def _scan_python_ast(file: str, source: str, tree: ast.AST) -> list[Finding]:
     # De-duplicate same file/line/finding and apply justified inline suppressions.
     unique: dict[tuple[str, int, str], Finding] = {}
     for f in findings:
-        if _has_justified_ignore(lines, f.line):
+        if _has_justified_ignore(lines, f.line, f.finding):
             continue
         unique[(f.file, f.line, f.finding)] = f
     return list(unique.values())

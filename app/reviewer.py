@@ -12,7 +12,7 @@ from .llm import LLMClient, SYSTEM_PROMPT
 from .models import Decision, Finding, ReviewResult, Severity
 from .static_analysis import scan_file
 
-ANALYZER_VERSION = "5"
+ANALYZER_VERSION = "6"
 PROMPT_HASH = hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:16]
 MAX_ITERATIONS = 2
 DEFAULT_MAX_FILE_BYTES = 1_048_576  # 1 MiB per file

@@ -187,3 +187,13 @@ def test_sarif_security_severity_and_fail_on_review_required(tmp_path):
     assert r0["properties"]["security-severity"] == "9.0"
     assert "primaryLocationLineHash" in r0["partialFingerprints"]
 
+
+def test_rule_scoped_inline_suppression():
+    code = '''
+import tempfile
+p = tempfile.mktemp(eval(user_input))  # sentinel: ignore[MKTEMP] legacy temp path fixture
+'''
+    findings = scan_python("scoped_sup.py", code)
+    assert len(findings) == 1
+    assert "eval" in findings[0].finding
+
