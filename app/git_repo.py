@@ -123,6 +123,24 @@ def safe_rmtree(path: Path | str) -> None:
         shutil.rmtree(target, ignore_errors=True)
 
 
+def validate_git_ref(ref: str) -> str:
+    """Validates a Git branch, tag, or ref name to prevent option injection."""
+    cleaned = ref.strip()
+    if not cleaned or cleaned.startswith("-"):
+        raise GitInvalidUrlError("Unable to clone repository: invalid branch or ref.")
+    if any(c in cleaned for c in "\0\r\n\t ") or ".." in cleaned:
+        raise GitInvalidUrlError("Unable to clone repository: invalid branch or ref.")
+    return cleaned
+
+
+def _sanitized_git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_CONFIG_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ASKPASS"] = ""
+    env["GCM_INTERACTIVE"] = "never"
+    return env
+
+
 def clone_repository(
     url: str,
     dest_dir: Path | str,
@@ -138,33 +156,37 @@ def clone_repository(
         raise GitUnavailableError("Git executable was not found. Install Git and try again.")
 
     validate_git_url(url)
+    validated_ref = validate_git_ref(ref) if ref is not None else None
 
     dest_path = Path(dest_dir)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Disable interactive terminal prompts and credential manager dialogs
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_ASKPASS"] = ""
-    env["GCM_INTERACTIVE"] = "never"
+    env = _sanitized_git_env()
+    cleaned_url = url.strip()
+    file_allow = "always" if cleaned_url.startswith("file://") else "never"
 
-    # Assemble clone command:
-    # - Disable hooks via core.hooksPath=""
-    # - Disable LFS filter processes
-    # - Shallow clone (--depth 1) for speed and safety
+    # Assemble clone command with protocol allowlist, disabled hooks/fsmonitor/LFS, and no submodules.
     cmd = [
         git_bin,
-        "-c", "core.hooksPath=",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.fsmonitor=false",
+        "-c", "protocol.allow=never",
+        "-c", "protocol.https.allow=always",
+        "-c", "protocol.http.allow=always",
+        "-c", "protocol.ssh.allow=always",
+        "-c", "protocol.git.allow=always",
+        "-c", f"protocol.file.allow={file_allow}",
         "-c", "filter.lfs.smudge=",
         "-c", "filter.lfs.clean=",
         "-c", "filter.lfs.process=",
         "-c", "filter.lfs.required=false",
         "clone",
         "--depth", "1",
+        "--no-recurse-submodules",
     ]
-    if ref:
-        cmd.extend(["--branch", ref])
-    cmd.extend([url, str(dest_path)])
+    if validated_ref:
+        cmd.extend(["--branch", validated_ref])
+    cmd.extend(["--", cleaned_url, str(dest_path)])
 
     try:
         proc = subprocess.run(
@@ -238,3 +260,59 @@ def acquire_repository(
             safe_rmtree(temp_dir)
     else:
         yield Path(target), None
+
+
+def get_diff_python_files(repo_dir: Path | str, base_ref: str = "HEAD") -> list[str]:
+    """
+    Returns sorted Python file paths changed relative to base_ref (plus untracked .py files)
+    within a local Git repository. Validates base_ref to prevent option injection.
+    """
+    git_bin = shutil.which("git")
+    if not git_bin:
+        raise GitUnavailableError("Git executable was not found. Install Git and try again.")
+    validated_ref = validate_git_ref(base_ref)
+    root = Path(repo_dir).resolve()
+
+    env = _sanitized_git_env()
+    diff_cmd = [
+        git_bin,
+        "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "diff.external=",
+        "-c", "core.pager=cat",
+        "-C", str(root),
+        "diff",
+        "--name-only",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--diff-filter=ACMRTUXB",
+        validated_ref,
+        "--",
+    ]
+    proc = subprocess.run(diff_cmd, capture_output=True, text=True, env=env, timeout=30)
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        raise GitError(f"Unable to compute git diff: {err or f'exit code {proc.returncode}'}")
+
+    untracked_cmd = [
+        git_bin,
+        "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=/dev/null",
+        "-C", str(root),
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "--",
+        "*.py",
+    ]
+    untracked = subprocess.run(untracked_cmd, capture_output=True, text=True, env=env, timeout=30)
+
+    candidates: set[str] = set()
+    for output in (proc.stdout, untracked.stdout if untracked.returncode == 0 else ""):
+        for line in (output or "").splitlines():
+            rel = line.strip()
+            if rel.endswith(".py"):
+                full = (root / rel).resolve()
+                if full.is_relative_to(root) and full.is_file() and not full.is_symlink():
+                    candidates.add(str(full))
+    return sorted(candidates)

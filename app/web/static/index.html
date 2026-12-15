@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mini ReviewSentinel — Local Security Console</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>Mini ReviewSentinel</span>
+    </div>
+    <nav class="tabs" aria-label="Primary">
+      <button class="tab active" data-tab="launcher">Scan &amp; Dashboard</button>
+      <button class="tab" data-tab="findings">Findings Explorer</button>
+      <button class="tab" data-tab="history">History &amp; Diff</button>
+    </nav>
+    <div id="health-pill" class="health-pill">Checking backend...</div>
+  </header>
+
+  <main class="container">
+    <section id="tab-launcher" class="panel active">
+      <form id="scan-form" class="card">
+        <h2>Scan Launcher</h2>
+        <div class="row">
+          <label class="field">
+            <span>Mode</span>
+            <select id="target-type">
+              <option value="local">Local Path</option>
+              <option value="diff">Git Diff (--diff)</option>
+              <option value="git_url">Remote Git URL</option>
+            </select>
+          </label>
+          <label class="field grow">
+            <span>Target Path or Git URL</span>
+            <input id="target-input" type="text" placeholder="e.g. C:\path\to\project or https://github.com/user/repo.git" required>
+          </label>
+          <label class="field">
+            <span>Ref / Base (optional)</span>
+            <input id="ref-input" type="text" placeholder="main or HEAD">
+          </label>
+        </div>
+        <div class="row align-center">
+          <label class="field grow">
+            <span>Exclude Dirs (comma-separated)</span>
+            <input id="exclude-input" type="text" placeholder="tests, vendor">
+          </label>
+          <label class="checkbox">
+            <input id="use-llm" type="checkbox" checked>
+            <span>Enable Gemini Contextual Review</span>
+          </label>
+          <button id="run-btn" type="submit" class="btn-primary">Run Review</button>
+        </div>
+        <div id="sse-progress" class="progress hidden"></div>
+      </form>
+
+      <div id="dashboard" class="hidden">
+        <div id="verdict-banner" class="verdict-banner"></div>
+        <div id="kpi-grid" class="kpi-grid"></div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Severity by Source</h3>
+            <div id="svg-chart"></div>
+          </div>
+          <div class="card">
+            <h3>Top Affected Files</h3>
+            <table class="tbl"><thead><tr><th>File</th><th>Count</th></tr></thead><tbody id="top-files-body"></tbody></table>
+          </div>
+        </div>
+        <div class="card export-bar">
+          <span>Export Report:</span>
+          <button type="button" class="btn-sec" data-export="pdf">PDF</button>
+          <button type="button" class="btn-sec" data-export="html">Print HTML</button>
+          <button type="button" class="btn-sec" data-export="sarif">SARIF 2.1.0</button>
+          <button type="button" class="btn-sec" data-export="markdown">Markdown</button>
+          <button type="button" class="btn-sec" data-export="json">JSON</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-findings" class="panel">
+      <div class="card filter-bar">
+        <select id="filter-sev">
+          <option value="">All Severities</option>
+          <option value="HIGH">HIGH</option>
+          <option value="MEDIUM">MEDIUM</option>
+          <option value="LOW">LOW</option>
+        </select>
+        <select id="filter-src">
+          <option value="">All Sources</option>
+          <option value="deterministic:ast">deterministic:ast</option>
+          <option value="deterministic:regex">deterministic:regex</option>
+          <option value="llm">llm</option>
+        </select>
+        <select id="group-by">
+          <option value="none">Group: Flat List</option>
+          <option value="file">Group by File</option>
+          <option value="rule">Group by Rule</option>
+        </select>
+        <input id="filter-text" type="text" placeholder="Search file, rule, or evidence...">
+        <span id="findings-count" class="health-pill"></span>
+      </div>
+      <div class="split-pane">
+        <div id="findings-list" class="card list-pane"></div>
+        <div id="finding-detail" class="card detail-pane">Select a finding to inspect evidence, code snippet, and remediation.</div>
+      </div>
+    </section>
+
+    <section id="tab-history" class="panel">
+      <div class="card">
+        <div class="row align-center space-between">
+          <h2>Review History</h2>
+          <div class="row align-center">
+            <button id="refresh-history" type="button" class="btn-sec">Refresh</button>
+            <button id="compare-btn" type="button" class="btn-primary" disabled>Select 2 to Compare (0/2)</button>
+          </div>
+        </div>
+        <table class="tbl">
+          <thead><tr><th>Cmp</th><th>Time</th><th>Target</th><th>Decision</th><th>H / M / L</th><th>Review ID</th></tr></thead>
+          <tbody id="history-body"></tbody>
+        </table>
+      </div>
+      <div id="compare-result" class="card hidden"></div>
+    </section>
+  </main>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
