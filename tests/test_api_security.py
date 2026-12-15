@@ -120,3 +120,16 @@ def test_api_host_csrf_path_jail_and_export(tmp_path, monkeypatch):
     cmp_resp = client.get(f"/api/reviews/compare?base_id={rid}&head_id={rid}")
     assert cmp_resp.status_code == 200
     assert cmp_resp.json()["added"] == []
+
+    # 6. Static Web UI SPA & zero-XSS check
+    idx = client.get("/?token=test-tok-123")
+    assert idx.status_code == 200
+    assert "Mini ReviewSentinel" in idx.text
+    assert "default-src 'self'" in idx.headers.get("Content-Security-Policy", "")
+    js_resp = client.get("/static/app.js")
+    assert js_resp.status_code == 200
+    assert "innerHTML" not in js_resp.text
+    assert "outerHTML" not in js_resp.text
+    assert "document.write" not in js_resp.text
+    css_resp = client.get("/static/app.css")
+    assert css_resp.status_code == 200

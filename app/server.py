@@ -308,7 +308,7 @@ def create_app(
     static_dir = Path(__file__).resolve().parent / "web" / "static"
     if static_dir.is_dir():
         @app.get("/")
-        def index(request: Request, tok: str | None = Query(default=None, alias="token")) -> FileResponse:
+        def index(tok: str | None = Query(default=None, alias="token")) -> FileResponse:
             resp = FileResponse(static_dir / "index.html")
             if tok == token:
                 resp.set_cookie("sentinel_session", token, httponly=True, samesite="strict")

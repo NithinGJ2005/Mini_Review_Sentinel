@@ -159,7 +159,34 @@ def run_review(
     return 1 if _should_fail(result, fail_on) else 0
 
 
+def _serve_command(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(description="Launch the local Mini ReviewSentinel Web UI.")
+    parser.add_argument("--port", type=int, default=8765, help="Localhost port (default: 8765)")
+    parser.add_argument("--workspace", default=".", help="Workspace root directory (default: .)")
+    parser.add_argument("--db", default="review_history.db", help="SQLite history database path")
+    s_args = parser.parse_args(argv)
+
+    _load_dotenv()
+    import secrets
+    try:
+        import uvicorn
+    except ImportError:
+        print("Web UI requires fastapi and uvicorn. Install with: pip install fastapi uvicorn", file=sys.stderr)
+        sys.exit(1)
+
+    from .server import create_app
+
+    token = secrets.token_urlsafe(32)
+    app = create_app(workspace_root=s_args.workspace, db_path=s_args.db, port=s_args.port, session_token=token)
+    print(f"Mini ReviewSentinel UI: http://127.0.0.1:{s_args.port}/?token={token}")
+    uvicorn.run(app, host="127.0.0.1", port=s_args.port, workers=1)
+
+
 def main() -> None:
+    if len(sys.argv) >= 2 and sys.argv[1] == "serve":
+        _serve_command(sys.argv[2:])
+        return
+
     parser = argparse.ArgumentParser(
         description="Mini ReviewSentinel - Automated code review for Python files and Git repositories.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
