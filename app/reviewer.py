@@ -12,7 +12,7 @@ from .llm import LLMClient, SYSTEM_PROMPT
 from .models import Decision, Finding, ReviewResult, Severity
 from .static_analysis import scan_file
 
-ANALYZER_VERSION = "3"
+ANALYZER_VERSION = "4"
 PROMPT_HASH = hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:16]
 MAX_ITERATIONS = 2
 DEFAULT_MAX_FILE_BYTES = 1_048_576  # 1 MiB per file
@@ -351,18 +351,22 @@ class ReviewEngine:
         ambiguous_basenames: set[str] = set()
         total_bytes = 0
 
+        analysis_incomplete = trunc_note is not None
         for file, rel_file, raw_bytes, skip_reason in file_entries:
             if skip_reason is not None or raw_bytes is None:
                 if skip_reason:
                     analysis_notes.append(skip_reason)
+                analysis_incomplete = True
                 continue
             if total_bytes + len(raw_bytes) > self.max_total_bytes:
                 analysis_notes.append(f"Static analysis skipped {rel_file}: Total review size limit ({self.max_total_bytes} bytes) reached")
+                analysis_incomplete = True
                 continue
             try:
                 source = raw_bytes.decode("utf-8")
             except UnicodeDecodeError as exc:
                 analysis_notes.append(f"Static analysis skipped {rel_file}: {exc}")
+                analysis_incomplete = True
                 continue
 
             total_bytes += len(raw_bytes)
@@ -414,6 +418,7 @@ class ReviewEngine:
             static_findings.extend(findings)
             if error:
                 analysis_notes.append(error.replace(str(Path(file)), rel_file))
+                analysis_incomplete = True
             safe_source = sanitize_source_for_prompt(source)
             safe_label = _sanitize_label(rel_file)
             source_parts.append(f"FILE: {safe_label}\n<UNTRUSTED_SOURCE>\n{safe_source}\n</UNTRUSTED_SOURCE>")
@@ -482,7 +487,9 @@ class ReviewEngine:
         bundle = ""
         file_texts.clear()
 
-        decision, static_risk, llm_risk, decision_notes = resolve(static_findings, llm_findings, llm_available)
+        decision, static_risk, llm_risk, decision_notes = resolve(
+            static_findings, llm_findings, llm_available, analysis_incomplete=analysis_incomplete
+        )
         notes.extend(decision_notes)
         all_findings = self._merge_findings(static_findings, llm_findings)
         bound_findings = self._bind_finding_decisions(all_findings, decision)

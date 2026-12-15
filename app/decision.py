@@ -11,7 +11,12 @@ def max_risk(findings: list[Finding]) -> Severity:
     return Severity.LOW
 
 
-def resolve(static_findings: list[Finding], llm_findings: list[Finding], llm_available: bool) -> tuple[Decision, Severity, Severity, list[str]]:
+def resolve(
+    static_findings: list[Finding],
+    llm_findings: list[Finding],
+    llm_available: bool,
+    analysis_incomplete: bool = False,
+) -> tuple[Decision, Severity, Severity, list[str]]:
     static_risk = max_risk(static_findings)
     llm_risk = max_risk(llm_findings) if llm_available else Severity.LOW
     notes: list[str] = []
@@ -37,6 +42,10 @@ def resolve(static_findings: list[Finding], llm_findings: list[Finding], llm_ava
 
     if static_risk == Severity.MEDIUM or llm_risk == Severity.MEDIUM:
         notes.append("Medium-risk evidence requires human review.")
+        return Decision.REVIEW_REQUIRED, static_risk, llm_risk, notes
+
+    if analysis_incomplete:
+        notes.append("Incomplete static analysis (unparseable, binary, or skipped file) requires human review rather than automatic approval.")
         return Decision.REVIEW_REQUIRED, static_risk, llm_risk, notes
 
     if not llm_available:

@@ -169,6 +169,53 @@ class _StaticAnalyzer(ast.NodeVisitor):
         self.generic_visit(node)
         self._pop_scope()
 
+    def _is_dynamic_sql_candidate(self, node: ast.AST) -> bool:
+        resolved, _ = self._resolve_expr(node, 0)
+        if isinstance(resolved, ast.JoinedStr):
+            interpolations = [v for v in resolved.values if isinstance(v, ast.FormattedValue)]
+            return any(not self._is_safe_placeholder_expr(v.value) for v in interpolations)
+        if isinstance(resolved, ast.BinOp) and isinstance(resolved.op, ast.Add):
+            return not self._is_static_expr(resolved)
+        if isinstance(resolved, ast.BinOp) and isinstance(resolved.op, ast.Mod):
+            return True
+        if isinstance(resolved, ast.Call) and isinstance(resolved.func, ast.Attribute) and resolved.func.attr == "format":
+            return True
+        return False
+
+    def _visit_branch_groups(self, groups: list[list[ast.stmt]]) -> None:
+        base = dict(self._scopes[-1])
+        branch_scopes: list[dict[str, tuple[ast.AST, int]]] = []
+        for stmts in groups:
+            if not stmts:
+                continue
+            self._scopes[-1] = dict(base)
+            for stmt in stmts:
+                self.visit(stmt)
+            branch_scopes.append(dict(self._scopes[-1]))
+
+        merged = dict(base)
+        all_vars: set[str] = set()
+        for sc in branch_scopes:
+            all_vars.update(sc.keys())
+        for name in all_vars:
+            candidates = [sc[name] for sc in branch_scopes if name in sc]
+            # Lattice-join: preserve any tainted/dynamic SQL binding over clean static literals.
+            unsafe_hit = next((c for c in candidates if self._is_dynamic_sql_candidate(c[0])), None)
+            merged[name] = unsafe_hit if unsafe_hit is not None else candidates[-1]
+        self._scopes[-1] = merged
+
+    def visit_If(self, node: ast.If) -> None:
+        self.visit(node.test)
+        self._visit_branch_groups([node.body, node.orelse])
+
+    def visit_Try(self, node: ast.Try) -> None:
+        groups = [node.body] + [h.body for h in node.handlers] + [node.orelse, node.finalbody]
+        self._visit_branch_groups(groups)
+
+    def visit_Match(self, node: ast.Match) -> None:
+        self.visit(node.subject)
+        self._visit_branch_groups([c.body for c in node.cases])
+
     def visit_Assign(self, node: ast.Assign) -> None:
         for target in node.targets:
             if isinstance(target, ast.Name):
@@ -270,10 +317,13 @@ class _StaticAnalyzer(ast.NodeVisitor):
             return
 
         if chain.startswith("subprocess.") and chain.split(".", 1)[1] in SUBPROCESS_SHELL_FUNCS:
-            shell_true = any(
-                kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
-                for kw in node.keywords
-            )
+            shell_true = False
+            for kw in node.keywords:
+                if kw.arg == "shell":
+                    resolved_kw, _ = self._resolve_expr(kw.value, node.lineno)
+                    if isinstance(resolved_kw, ast.Constant) and resolved_kw.value is True:
+                        shell_true = True
+                        break
             if shell_true and node.args:
                 cmd_node, _ = self._resolve_expr(node.args[0], node.lineno)
                 if not self._is_static_expr(cmd_node):
@@ -355,9 +405,11 @@ class _StaticAnalyzer(ast.NodeVisitor):
 
 
 def scan_python(file: str, source: str) -> list[Finding]:
+    if "\x00" in source:
+        return []
     try:
         tree = ast.parse(source, filename=file)
-    except SyntaxError:
+    except (SyntaxError, ValueError):
         return []  # analysis failure is non-fatal; caller records it
     return _scan_python_ast(file, source, tree)
 
@@ -422,9 +474,11 @@ def scan_file(file: str, source: str | None = None) -> tuple[list[Finding], str 
         except (OSError, UnicodeDecodeError) as exc:
             return [], f"Could not read {file}: {exc}"
     if path.suffix == ".py":
+        if "\x00" in source:
+            return [], f"Python parse failure in {file}: source contains NUL bytes"
         try:
             tree = ast.parse(source, filename=file)
-        except SyntaxError as exc:
+        except (SyntaxError, ValueError) as exc:
             return [], f"Python parse failure in {file}: {exc}"
         return _scan_python_ast(file, source, tree), None
     return [], None

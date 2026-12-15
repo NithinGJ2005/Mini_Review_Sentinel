@@ -70,13 +70,27 @@ class GeminiLLM(LLMClient):
     def __init__(self, model: str | None = None, timeout_seconds: float = 30.0):
         self.model_name = model or os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
         self.timeout_seconds = timeout_seconds
-        try:
-            import google.generativeai as genai
-        except ImportError as exc:
-            raise RuntimeError("google-generativeai is not installed") from exc
         key = os.environ.get("GOOGLE_API_KEY")
         if not key:
             raise RuntimeError("GOOGLE_API_KEY is not configured")
+
+        self._use_ga_sdk = False
+        try:
+            from google import genai  # type: ignore[import-not-found]
+            from google.genai import types  # type: ignore[import-not-found]
+
+            self._genai_types = types
+            self.client = genai.Client(api_key=key)
+            self._use_ga_sdk = True
+            self._has_system_instruction = True
+            return
+        except ImportError:
+            pass
+
+        try:
+            import google.generativeai as genai
+        except ImportError as exc:
+            raise RuntimeError("Neither google-genai nor google-generativeai is installed") from exc
         genai.configure(api_key=key)
         try:
             self.model = genai.GenerativeModel(self.model_name, system_instruction=SYSTEM_PROMPT)
@@ -93,6 +107,24 @@ class GeminiLLM(LLMClient):
         if additional_context:
             parts.append("ADDITIONAL_CONTEXT_BEGIN\n" + additional_context + "\nADDITIONAL_CONTEXT_END")
         prompt = "\n\n".join(parts)
+
+        if self._use_ga_sdk:
+            types = self._genai_types
+            config = types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                temperature=0.0,
+                max_output_tokens=1200,
+                response_mime_type="application/json",
+            )
+            response = self.client.models.generate_content(
+                model=self.model_name,
+                contents=prompt,
+                config=config,
+            )
+            raw_text = getattr(response, "text", None) or ""
+            if not raw_text.strip():
+                raise ValueError("Empty response from Gemini")
+            return parse_llm_payload(raw_text)
 
         gen_config: dict[str, Any] = {"temperature": 0.0, "max_output_tokens": 1200}
         req_opts = {"timeout": self.timeout_seconds}
