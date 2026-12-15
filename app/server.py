@@ -39,7 +39,9 @@ except ImportError:
     ReviewRequest = Any  # type: ignore[misc, assignment]
 
 
-def resolve_workspace_target(target: str, workspace_root: Path) -> Path:
+def resolve_workspace_target(target: str, workspace_root: Path | None) -> Path:
+    if workspace_root is None:
+        return Path(target).resolve(strict=True)
     root = workspace_root.resolve(strict=True)
     candidate = (root / target).resolve(strict=True) if not Path(target).is_absolute() else Path(target).resolve(strict=True)
     if not candidate.is_relative_to(root):
@@ -56,7 +58,7 @@ def _pdf_available() -> bool:
 
 
 def create_app(
-    workspace_root: Path | str = ".",
+    workspace_root: Path | str | None = ".",
     db_path: str = "review_history.db",
     port: int = 8765,
     session_token: str | None = None,
@@ -69,7 +71,7 @@ def create_app(
     except ImportError as exc:
         raise RuntimeError("Web UI requires fastapi and uvicorn. Install with: pip install fastapi uvicorn") from exc
 
-    root_path = Path(workspace_root).resolve()
+    root_path: Path | None = Path(workspace_root).resolve() if workspace_root is not None else None
     token = session_token or secrets.token_urlsafe(32)
     storage = ReviewStorage(db_path=db_path)
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
@@ -146,7 +148,7 @@ def create_app(
                 base_dir_str: str | None = str(repo_dir)
             else:
                 py_files = collect_python_files([str(target_path)], extra_excluded_dirs=extra_excl)
-                base_dir_str = str(root_path)
+                base_dir_str = str(root_path) if root_path is not None else str(target_path if target_path.is_dir() else target_path.parent)
             _update("llm_review")
             result = engine.review_files(py_files, base_dir=base_dir_str)
 
@@ -162,7 +164,7 @@ def create_app(
             "version": "1.0.0",
             "llm_configured": bool(os.getenv("GOOGLE_API_KEY")),
             "pdf_available": _pdf_available(),
-            "workspace_root": str(root_path),
+            "workspace_root": str(root_path) if root_path is not None else "unrestricted (local loopback)",
         }
 
     @app.post("/api/review")

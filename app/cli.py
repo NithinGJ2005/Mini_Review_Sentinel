@@ -162,12 +162,15 @@ def run_review(
 def _serve_command(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(description="Launch the local Mini ReviewSentinel Web UI.")
     parser.add_argument("--port", type=int, default=8765, help="Localhost port (default: 8765)")
-    parser.add_argument("--workspace", default=".", help="Workspace root directory (default: .)")
+    parser.add_argument("--workspace", default=None, help="Optional workspace root directory to jail local scans")
     parser.add_argument("--db", default="review_history.db", help="SQLite history database path")
+    parser.add_argument("--no-browser", action="store_true", help="Do not auto-open the default web browser")
     s_args = parser.parse_args(argv)
 
     _load_dotenv()
     import secrets
+    import threading
+    import webbrowser
     try:
         import uvicorn
     except ImportError:
@@ -178,7 +181,10 @@ def _serve_command(argv: list[str]) -> None:
 
     token = secrets.token_urlsafe(32)
     app = create_app(workspace_root=s_args.workspace, db_path=s_args.db, port=s_args.port, session_token=token)
-    print(f"Mini ReviewSentinel UI: http://127.0.0.1:{s_args.port}/?token={token}")
+    url = f"http://127.0.0.1:{s_args.port}/?token={token}"
+    print(f"Mini ReviewSentinel UI: {url}")
+    if not s_args.no_browser:
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     uvicorn.run(app, host="127.0.0.1", port=s_args.port, workers=1)
 
 
