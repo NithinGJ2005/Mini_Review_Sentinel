@@ -75,12 +75,13 @@ def to_pdf_bytes(result: ReviewResult, target_label: str = "") -> bytes:
             [
                 result.decision.value,
                 result.static_risk.value,
-                result.llm_risk.value,
+                result.llm_risk.value if result.llm_available else "OFF / N/A",
                 f"{counts.get('HIGH', 0)} / {counts.get('MEDIUM', 0)} / {counts.get('LOW', 0)}",
-                f"{result.iterations} / {result.cached}",
+                f"{result.iterations} / {'Cached' if result.cached else 'Fresh'}",
             ],
         ],
         colWidths=[1.35 * inch, 1.15 * inch, 1.15 * inch, 1.65 * inch, 1.7 * inch],
+        splitInRow=1,
     )
     kpi_table.setStyle(
         TableStyle(
@@ -115,7 +116,7 @@ def to_pdf_bytes(result: ReviewResult, target_label: str = "") -> bytes:
 
     if file_counts:
         top_rows = [["File", "Findings"]] + [[_xml_safe(fn, 90), str(cnt)] for fn, cnt in file_counts.most_common(10)]
-        top_tbl = Table(top_rows, colWidths=[5.8 * inch, 1.2 * inch], repeatRows=1)
+        top_tbl = Table(top_rows, colWidths=[5.8 * inch, 1.2 * inch], repeatRows=1, splitInRow=1)
         top_tbl.setStyle(
             TableStyle(
                 [

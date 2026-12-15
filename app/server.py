@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -80,6 +81,8 @@ def create_app(
 
     jobs: dict[str, dict[str, Any]] = {}
     jobs_lock = threading.Lock()
+    scan_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sentinel_scan")
+    scan_semaphore = asyncio.Semaphore(2)
 
     app = FastAPI(title="Mini ReviewSentinel UI", version="1.0.0")
 
@@ -88,6 +91,10 @@ def create_app(
         host = request.headers.get("host", "")
         if host not in allowed_hosts:
             return JSONResponse({"detail": "Forbidden Host header"}, status_code=403)
+
+        sec_fetch = request.headers.get("sec-fetch-site", "").lower()
+        if sec_fetch == "cross-site":
+            return JSONResponse({"detail": "Cross-site requests are forbidden"}, status_code=403)
 
         if request.method == "POST":
             origin = request.headers.get("origin")
@@ -168,28 +175,32 @@ def create_app(
         }
 
     @app.post("/api/review")
-    def start_review(req: ReviewRequest) -> JSONResponse:
+    async def start_review(req: ReviewRequest) -> JSONResponse:
         if req.async_mode:
             job_id = uuid.uuid4().hex
             with jobs_lock:
                 jobs[job_id] = {"stage": "queued", "stages": ["queued"], "done": False, "result": None, "error": None}
 
-            def _runner() -> None:
-                try:
-                    res_dict = _execute_scan(req, job_id=job_id)
-                    with jobs_lock:
-                        jobs[job_id]["result"] = res_dict
-                        jobs[job_id]["done"] = True
-                except Exception as exc:
-                    with jobs_lock:
-                        jobs[job_id]["error"] = str(exc)
-                        jobs[job_id]["done"] = True
+            async def _async_runner() -> None:
+                async with scan_semaphore:
+                    loop = asyncio.get_running_loop()
+                    try:
+                        res_dict = await loop.run_in_executor(scan_pool, lambda: _execute_scan(req, job_id=job_id))
+                        with jobs_lock:
+                            jobs[job_id]["result"] = res_dict
+                            jobs[job_id]["done"] = True
+                    except Exception as exc:
+                        with jobs_lock:
+                            jobs[job_id]["error"] = str(exc)
+                            jobs[job_id]["done"] = True
 
-            threading.Thread(target=_runner, daemon=True).start()
+            asyncio.create_task(_async_runner())
             return JSONResponse({"job_id": job_id, "stream_url": f"/api/jobs/{job_id}/events"}, status_code=202)
 
         try:
-            res_dict = _execute_scan(req)
+            async with scan_semaphore:
+                loop = asyncio.get_running_loop()
+                res_dict = await loop.run_in_executor(scan_pool, lambda: _execute_scan(req))
             return JSONResponse(res_dict, status_code=200)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -269,7 +280,7 @@ def create_app(
         return payload
 
     @app.get("/api/reviews/{review_id}/export")
-    def export_review(
+    async def export_review(
         review_id: str,
         format: str = Query(default="html", pattern="^(pdf|html|markdown|sarif|json)$"),
     ) -> Response:
@@ -285,7 +296,8 @@ def create_app(
 
         if format == "pdf":
             try:
-                content = to_pdf_bytes(res, target_label=target_label)
+                loop = asyncio.get_running_loop()
+                content = await loop.run_in_executor(scan_pool, lambda: to_pdf_bytes(res, target_label=target_label))
             except RuntimeError as exc:
                 raise HTTPException(status_code=501, detail=str(exc)) from exc
             media = "application/pdf"

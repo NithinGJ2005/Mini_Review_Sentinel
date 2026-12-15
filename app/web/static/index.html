@@ -94,7 +94,13 @@
           <option value="deterministic:regex">deterministic:regex</option>
           <option value="llm">llm</option>
         </select>
+        <select id="group-by">
+          <option value="none">Group: Flat List</option>
+          <option value="file">Group by File</option>
+          <option value="rule">Group by Rule</option>
+        </select>
         <input id="filter-text" type="text" placeholder="Search file, rule, or evidence...">
+        <span id="findings-count" class="health-pill"></span>
       </div>
       <div class="split-pane">
         <div id="findings-list" class="card list-pane"></div>
@@ -108,7 +114,7 @@
           <h2>Review History</h2>
           <div class="row align-center">
             <button id="refresh-history" type="button" class="btn-sec">Refresh</button>
-            <button id="compare-btn" type="button" class="btn-primary" disabled>Compare Selected (2)</button>
+            <button id="compare-btn" type="button" class="btn-primary" disabled>Select 2 to Compare (0/2)</button>
           </div>
         </div>
         <table class="tbl">

@@ -133,6 +133,14 @@ def validate_git_ref(ref: str) -> str:
     return cleaned
 
 
+def _sanitized_git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_CONFIG_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ASKPASS"] = ""
+    env["GCM_INTERACTIVE"] = "never"
+    return env
+
+
 def clone_repository(
     url: str,
     dest_dir: Path | str,
@@ -153,21 +161,21 @@ def clone_repository(
     dest_path = Path(dest_dir)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Disable interactive terminal prompts and credential manager dialogs
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_ASKPASS"] = ""
-    env["GCM_INTERACTIVE"] = "never"
+    env = _sanitized_git_env()
+    cleaned_url = url.strip()
+    file_allow = "always" if cleaned_url.startswith("file://") else "never"
 
-    # Assemble clone command:
-    # - Disable hooks via core.hooksPath=""
-    # - Disable ext:: protocol and LFS filter processes
-    # - Disable submodule recursion
-    # - Shallow clone (--depth 1) for speed and safety
+    # Assemble clone command with protocol allowlist, disabled hooks/fsmonitor/LFS, and no submodules.
     cmd = [
         git_bin,
-        "-c", "core.hooksPath=",
-        "-c", "protocol.ext.allow=never",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.fsmonitor=false",
+        "-c", "protocol.allow=never",
+        "-c", "protocol.https.allow=always",
+        "-c", "protocol.http.allow=always",
+        "-c", "protocol.ssh.allow=always",
+        "-c", "protocol.git.allow=always",
+        "-c", f"protocol.file.allow={file_allow}",
         "-c", "filter.lfs.smudge=",
         "-c", "filter.lfs.clean=",
         "-c", "filter.lfs.process=",
@@ -178,7 +186,7 @@ def clone_repository(
     ]
     if validated_ref:
         cmd.extend(["--branch", validated_ref])
-    cmd.extend(["--", url.strip(), str(dest_path)])
+    cmd.extend(["--", cleaned_url, str(dest_path)])
 
     try:
         proc = subprocess.run(
@@ -265,22 +273,31 @@ def get_diff_python_files(repo_dir: Path | str, base_ref: str = "HEAD") -> list[
     validated_ref = validate_git_ref(base_ref)
     root = Path(repo_dir).resolve()
 
+    env = _sanitized_git_env()
     diff_cmd = [
         git_bin,
+        "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "diff.external=",
+        "-c", "core.pager=cat",
         "-C", str(root),
         "diff",
         "--name-only",
+        "--no-ext-diff",
+        "--no-textconv",
         "--diff-filter=ACMRTUXB",
         validated_ref,
         "--",
     ]
-    proc = subprocess.run(diff_cmd, capture_output=True, text=True, timeout=30)
+    proc = subprocess.run(diff_cmd, capture_output=True, text=True, env=env, timeout=30)
     if proc.returncode != 0:
         err = (proc.stderr or "").strip()
         raise GitError(f"Unable to compute git diff: {err or f'exit code {proc.returncode}'}")
 
     untracked_cmd = [
         git_bin,
+        "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=/dev/null",
         "-C", str(root),
         "ls-files",
         "--others",
@@ -288,7 +305,7 @@ def get_diff_python_files(repo_dir: Path | str, base_ref: str = "HEAD") -> list[
         "--",
         "*.py",
     ]
-    untracked = subprocess.run(untracked_cmd, capture_output=True, text=True, timeout=30)
+    untracked = subprocess.run(untracked_cmd, capture_output=True, text=True, env=env, timeout=30)
 
     candidates: set[str] = set()
     for output in (proc.stdout, untracked.stdout if untracked.returncode == 0 else ""):

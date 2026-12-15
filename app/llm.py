@@ -115,6 +115,7 @@ class GeminiLLM(LLMClient):
                 temperature=0.0,
                 max_output_tokens=1200,
                 response_mime_type="application/json",
+                http_options=types.HttpOptions(timeout=int(self.timeout_seconds * 1000)),
             )
             response = self.client.models.generate_content(
                 model=self.model_name,

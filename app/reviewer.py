@@ -34,7 +34,16 @@ _DELIMITER_RE = re.compile(
     r"(</?UNTRUSTED_SOURCE>|SOURCE_BUNDLE_(?:BEGIN|END)|ADDITIONAL_CONTEXT_(?:BEGIN|END))",
     re.IGNORECASE,
 )
-_CONTROL_AND_BIDI_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_CONTROL_AND_BIDI_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ufe00-\ufe0f\U000e0000-\U000e007f]"
+)
+
+
+def _is_link_or_junction(p: Path) -> bool:
+    if p.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(isjunction and isjunction(p))
 
 
 def collect_python_files(paths: list[str], extra_excluded_dirs: set[str] | None = None) -> list[str]:
@@ -50,7 +59,7 @@ def collect_python_files(paths: list[str], extra_excluded_dirs: set[str] | None 
                 result.append(path_str)
             continue
 
-        if p.is_symlink():
+        if _is_link_or_junction(p):
             continue
 
         if p.is_file():
@@ -64,13 +73,13 @@ def collect_python_files(paths: list[str], extra_excluded_dirs: set[str] | None 
             for root, dirs, files in os.walk(p, followlinks=False):
                 dirs[:] = [
                     d for d in dirs
-                    if d not in excluded and not d.endswith(".egg-info") and not (Path(root) / d).is_symlink()
+                    if d not in excluded and not d.endswith(".egg-info") and not _is_link_or_junction(Path(root) / d)
                 ]
                 dirs.sort()
                 for file in sorted(files):
                     if file.endswith(".py"):
                         fpath_obj = Path(root) / file
-                        if fpath_obj.is_symlink():
+                        if _is_link_or_junction(fpath_obj):
                             continue
                         fpath = str(fpath_obj)
                         if fpath not in collected:
@@ -299,8 +308,8 @@ class ReviewEngine:
                 except OSError as exc:
                     file_entries.append((file, rel_file, None, f"Static analysis skipped {rel_file}: {exc}"))
                     continue
-            if p.is_symlink():
-                file_entries.append((file, rel_file, None, f"Static analysis skipped {rel_file}: Symbolic links are not analyzed"))
+            if _is_link_or_junction(p):
+                file_entries.append((file, rel_file, None, f"Static analysis skipped {rel_file}: Symbolic links and junctions are not analyzed"))
                 continue
             if not p.is_file():
                 file_entries.append((file, rel_file, None, f"Static analysis skipped {rel_file}: File not found or not a regular file"))
@@ -545,7 +554,7 @@ class ReviewEngine:
                     rel_file = file
             source = file_texts.get(rel_file) if file_texts is not None else None
             if source is None:
-                if p.is_symlink() or not p.is_file():
+                if _is_link_or_junction(p) or not p.is_file():
                     continue
                 source = p.read_text(encoding="utf-8", errors="replace")
             lines = source.splitlines()

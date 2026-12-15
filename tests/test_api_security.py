@@ -61,9 +61,11 @@ def test_api_host_csrf_path_jail_and_export(tmp_path, monkeypatch):
     )
     client = TestClient(app)
 
-    # 1. Host header DNS-rebinding protection
+    # 1. Host header DNS-rebinding & Sec-Fetch-Site protection
     bad_host = client.get("/api/health", headers={"Host": "evil.attacker:8765"})
     assert bad_host.status_code == 403
+    cross_site = client.get("/api/health", headers={"Sec-Fetch-Site": "cross-site"})
+    assert cross_site.status_code == 403
 
     # 2. /api/health never leaks GOOGLE_API_KEY
     health = client.get("/api/health")

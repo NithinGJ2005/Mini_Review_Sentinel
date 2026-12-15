@@ -228,9 +228,9 @@ def to_html(result: ReviewResult, target_label: str = "") -> str:
   </div>
   <div class="kpis">
     <div class="kpi"><div class="k-label">Static Risk</div><div class="k-val">{esc(result.static_risk.value)}</div></div>
-    <div class="kpi"><div class="k-label">LLM Risk</div><div class="k-val">{esc(result.llm_risk.value)}</div></div>
+    <div class="kpi"><div class="k-label">LLM Risk</div><div class="k-val">{esc(result.llm_risk.value if result.llm_available else "OFF / N/A")}</div></div>
     <div class="kpi"><div class="k-label">Findings (H/M/L)</div><div class="k-val">{counts.get("HIGH",0)} / {counts.get("MEDIUM",0)} / {counts.get("LOW",0)}</div></div>
-    <div class="kpi"><div class="k-label">Iterations / Cached</div><div class="k-val">{result.iterations} / {result.cached}</div></div>
+    <div class="kpi"><div class="k-label">Iterations / Status</div><div class="k-val">{result.iterations} / {"Cached" if result.cached else "Fresh"}</div></div>
   </div>
   <h2 style="font-size:16px;">Top Affected Files</h2>
   <table><thead><tr><th>File</th><th>Findings</th></tr></thead><tbody>{top_files_rows}</tbody></table>
