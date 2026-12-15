@@ -307,4 +307,18 @@ document.getElementById("compare-btn").addEventListener("click", async () => {
   );
 });
 
-initHealth();
+async function initApp() {
+  await initHealth();
+  const params = new URLSearchParams(window.location.search);
+  const rid = params.get("review_id");
+  const tab = params.get("tab");
+  if (rid) {
+    await loadReviewDetail(rid);
+  }
+  if (tab) {
+    const btn = document.querySelector(`.tab[data-tab="${tab}"]`);
+    if (btn) btn.click();
+  }
+}
+
+initApp();
