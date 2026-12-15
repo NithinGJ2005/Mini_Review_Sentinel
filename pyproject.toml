@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mini-reviewsentinel"
+version = "1.0.0"
+description = "Deterministic-first AI-assisted Python code review engine with local Web UI and SARIF/PDF reporting."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+llm = ["google-genai>=1.0.0"]
+pdf = ["reportlab>=4.0.4"]
+ui = ["fastapi>=0.115.0", "uvicorn>=0.30.0"]
+all = ["google-genai>=1.0.0", "reportlab>=4.0.4", "fastapi>=0.115.0", "uvicorn>=0.30.0"]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+reviewsentinel = "app.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["app*"]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
+import hashlib
 import html
 import json
 import re
@@ -47,6 +48,7 @@ def to_sarif(result: ReviewResult) -> dict[str, Any]:
     for f in sort_findings_deterministically(result.findings):
         rid = _rule_id(f.finding)
         precision = "very-high" if f.source.startswith("deterministic") else "medium"
+        sec_sev = {Severity.HIGH: "9.0", Severity.MEDIUM: "6.0", Severity.LOW: "3.0"}[f.severity]
         if rid not in rules_seen:
             rules_seen[rid] = {
                 "id": rid,
@@ -54,9 +56,10 @@ def to_sarif(result: ReviewResult) -> dict[str, Any]:
                 "shortDescription": {"text": f.finding},
                 "help": {"text": f.recommendation},
                 "defaultConfiguration": {"level": _sarif_level(f.severity)},
-                "properties": {"precision": precision},
+                "properties": {"precision": precision, "security-severity": sec_sev},
             }
         uri = f.file.replace("\\", "/").lstrip("/")
+        fp_hash = hashlib.sha256(f"{uri}:{rid}:{f.line}".encode("utf-8")).hexdigest()[:32]
         results.append(
             {
                 "ruleId": rid,
@@ -70,11 +73,13 @@ def to_sarif(result: ReviewResult) -> dict[str, Any]:
                         }
                     }
                 ],
+                "partialFingerprints": {"primaryLocationLineHash": fp_hash},
                 "properties": {
                     "source": f.source,
                     "confidence": round(f.confidence, 3),
                     "decision": f.decision or "REVIEW_REQUIRED",
                     "precision": precision,
+                    "security-severity": sec_sev,
                 },
             }
         )

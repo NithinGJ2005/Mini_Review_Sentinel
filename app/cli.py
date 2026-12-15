@@ -93,6 +93,8 @@ def _load_dotenv() -> None:
 def _should_fail(result: ReviewResult, fail_on: str) -> bool:
     if fail_on == "rejected":
         return result.decision == Decision.REJECTED
+    if fail_on == "review_required":
+        return result.decision in (Decision.REJECTED, Decision.REVIEW_REQUIRED)
     if fail_on == "high":
         return any(f.severity == Severity.HIGH for f in result.findings)
     if fail_on == "medium":
@@ -222,7 +224,7 @@ Examples:
     parser.add_argument("--format", choices=["text", "json", "sarif", "markdown", "html", "pdf"], default=None, help="Output format")
     parser.add_argument("-o", "--output", action="append", default=None, metavar="PATH", help="Write report to file (repeatable; infers format from extension)")
     parser.add_argument("--diff", nargs="?", const="HEAD", default=None, metavar="BASE_REF", help="Review only changed Python files vs BASE_REF (default: HEAD)")
-    parser.add_argument("--fail-on", choices=["none", "rejected", "high", "medium"], default=None, help="Exit with code 1 when threshold is met")
+    parser.add_argument("--fail-on", choices=["none", "rejected", "review_required", "high", "medium"], default=None, help="Exit with code 1 when threshold is met")
     parser.add_argument("--config", default=None, help="Path to .reviewsentinel.toml or pyproject.toml")
     args = parser.parse_args()
 

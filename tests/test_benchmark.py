@@ -102,3 +102,88 @@ def test_deterministic_accuracy_benchmark_precision_recall_fpr():
     assert precision == 1.0
     assert recall == 1.0
     assert fpr == 0.0
+
+
+def test_walrus_loop_kwargs_and_import_aliases():
+    code = '''
+from os import system as run_sys
+import pickle as pkl
+import subprocess
+
+def test_walrus(cursor, uid):
+    if (q := f"SELECT * FROM users WHERE id = {uid}"):
+        cursor.execute(q)
+
+def test_loop(cursor, items):
+    q = "SELECT 1"
+    for item in items:
+        cursor.execute(q)
+        q += f" OR id = {item}"
+
+def test_kwargs(arg):
+    opts = {"shell": True}
+    subprocess.run("echo " + arg, **opts)
+
+def test_aliases(arg, data):
+    run_sys("ls " + arg)
+    return pkl.loads(data)
+'''
+    findings = scan_python("edge_ast.py", code)
+    names = [f.finding for f in findings]
+    assert names.count("SQL Injection") == 2
+    assert names.count("Command Injection") == 2
+    assert "Unsafe deserialization" in names
+
+
+def test_tls_ml_tarslip_template_and_trojan_source_rules():
+    vuln_code = '''
+import requests, ssl, torch, tarfile, jinja2, flask
+
+requests.get("https://example.com", verify=False)
+ssl._create_unverified_context()
+torch.load("model.pt")
+tarfile.open("a.tar").extractall("/tmp/out")
+jinja2.Environment(autoescape=False)
+def view(user_tpl):
+    return flask.render_template_string(user_tpl)
+# Trojan \u202e hidden
+'''
+    findings = scan_python("new_rules.py", vuln_code)
+    titles = {f.finding for f in findings}
+    assert "Disabled TLS Verification" in titles
+    assert "Unsafe deserialization" in titles
+    assert "Tar Slip / Unsafe Archive Extraction" in titles
+    assert "Disabled Template Autoescape" in titles
+    assert "Server-Side Template Injection" in titles
+    assert "Hidden Unicode / Trojan Source" in titles
+
+    safe_code = '''
+import requests, torch, tarfile, jinja2, flask
+requests.get("https://example.com", verify=True)
+torch.load("model.pt", weights_only=True)
+tarfile.open("a.tar").extractall("/tmp/out", filter="data")
+jinja2.Environment(autoescape=True)
+flask.render_template_string("<h1>Hello</h1>")
+'''
+    assert scan_python("safe_new.py", safe_code) == []
+
+
+def test_sarif_security_severity_and_fail_on_review_required(tmp_path):
+    from app.cli import _should_fail
+    from app.reporting import to_sarif
+
+    bad_syn = tmp_path / "broken.py"
+    bad_syn.write_text("def broken(:\n", encoding="utf-8")
+    res = ReviewEngine(MockLLM([base_llm()]), db_path=str(tmp_path / "fail.db")).review_files([str(bad_syn)])
+    assert res.decision == Decision.REVIEW_REQUIRED
+    assert _should_fail(res, "review_required") is True
+    assert _should_fail(res, "rejected") is False
+
+    vuln = tmp_path / "v.py"
+    vuln.write_text("eval(x)\n", encoding="utf-8")
+    res2 = ReviewEngine(MockLLM([base_llm()]), db_path=str(tmp_path / "sarif.db")).review_files([str(vuln)])
+    sarif = to_sarif(res2)
+    r0 = sarif["runs"][0]["results"][0]
+    assert r0["properties"]["security-severity"] == "9.0"
+    assert "primaryLocationLineHash" in r0["partialFingerprints"]
+

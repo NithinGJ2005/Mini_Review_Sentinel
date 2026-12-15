@@ -44,6 +44,8 @@ _INLINE_IGNORE_RE = re.compile(r"#\s*sentinel:\s*ignore\s+(.+)$", re.IGNORECASE)
 SQL_EXEC_METHODS = {"execute", "executemany", "executescript"}
 SUBPROCESS_SHELL_FUNCS = {"run", "Popen", "call", "check_output", "check_call"}
 SAFE_YAML_LOADERS = {"SafeLoader", "CSafeLoader", "BaseLoader", "CBaseLoader"}
+HTTP_CLIENT_MODULES = {"requests", "httpx"}
+_TROJAN_OR_TAG_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]")
 
 
 def _is_placeholder_secret(value_text: str) -> bool:
@@ -80,6 +82,28 @@ class _StaticAnalyzer(ast.NodeVisitor):
         self.file = file
         self.findings: list[Finding] = []
         self._scopes: list[dict[str, tuple[ast.AST, int]]] = [{}]
+        self._aliases: dict[str, str] = {}
+
+    def _resolve_chain(self, node: ast.AST) -> str | None:
+        raw = _attr_chain(node)
+        if not raw:
+            return None
+        head, *rest = raw.split(".")
+        mapped = self._aliases.get(head, head)
+        return ".".join([mapped, *rest]) if rest else mapped
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            bound = alias.asname or alias.name.split(".")[0]
+            self._aliases[bound] = alias.name if alias.asname else bound
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        mod = node.module or ""
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            bound = alias.asname or alias.name
+            self._aliases[bound] = f"{mod}.{alias.name}" if mod else alias.name
 
     def _push_scope(self) -> None:
         self._scopes.append({})
@@ -216,6 +240,26 @@ class _StaticAnalyzer(ast.NodeVisitor):
         self.visit(node.subject)
         self._visit_branch_groups([c.body for c in node.cases])
 
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        self.visit(node.value)
+        if isinstance(node.target, ast.Name):
+            self._set_var(node.target.id, node.value, getattr(node, "lineno", 1))
+
+    def visit_For(self, node: ast.For) -> None:
+        self.visit(node.iter)
+        self._visit_loop([*node.body, *node.orelse])
+
+    def visit_While(self, node: ast.While) -> None:
+        self.visit(node.test)
+        self._visit_loop([*node.body, *node.orelse])
+
+    def _visit_loop(self, stmts: list[ast.stmt]) -> None:
+        if not stmts:
+            return
+        # Two-pass loop-carried taint propagation.
+        self._visit_branch_groups([stmts, []])
+        self._visit_branch_groups([stmts, []])
+
     def visit_Assign(self, node: ast.Assign) -> None:
         for target in node.targets:
             if isinstance(target, ast.Name):
@@ -239,6 +283,8 @@ class _StaticAnalyzer(ast.NodeVisitor):
         self._check_command_injection(node)
         self._check_unsafe_deserialization(node)
         self._check_insecure_tempfile(node)
+        self._check_tls_verification(node)
+        self._check_archive_and_template(node)
         self.generic_visit(node)
 
     def _check_eval_exec(self, node: ast.Call) -> None:
@@ -297,7 +343,7 @@ class _StaticAnalyzer(ast.NodeVisitor):
             )
 
     def _check_command_injection(self, node: ast.Call) -> None:
-        chain = _attr_chain(node.func)
+        chain = self._resolve_chain(node.func)
         if not chain:
             return
         if chain in {"os.system", "os.popen"} and node.args:
@@ -324,6 +370,15 @@ class _StaticAnalyzer(ast.NodeVisitor):
                     if isinstance(resolved_kw, ast.Constant) and resolved_kw.value is True:
                         shell_true = True
                         break
+                elif kw.arg is None:
+                    resolved_dict, _ = self._resolve_expr(kw.value, node.lineno)
+                    if isinstance(resolved_dict, ast.Dict):
+                        for k_node, v_node in zip(resolved_dict.keys, resolved_dict.values):
+                            if isinstance(k_node, ast.Constant) and k_node.value == "shell":
+                                rv, _ = self._resolve_expr(v_node, node.lineno)
+                                if isinstance(rv, ast.Constant) and rv.value is True:
+                                    shell_true = True
+                                    break
             if shell_true and node.args:
                 cmd_node, _ = self._resolve_expr(node.args[0], node.lineno)
                 if not self._is_static_expr(cmd_node):
@@ -340,10 +395,21 @@ class _StaticAnalyzer(ast.NodeVisitor):
                     )
 
     def _check_unsafe_deserialization(self, node: ast.Call) -> None:
-        chain = _attr_chain(node.func)
+        chain = self._resolve_chain(node.func)
         if not chain:
             return
-        if chain in {"pickle.load", "pickle.loads", "cPickle.load", "cPickle.loads", "marshal.loads"}:
+        if chain in {
+            "pickle.load",
+            "pickle.loads",
+            "cPickle.load",
+            "cPickle.loads",
+            "marshal.loads",
+            "joblib.load",
+            "dill.load",
+            "dill.loads",
+            "cloudpickle.load",
+            "cloudpickle.loads",
+        }:
             self.findings.append(
                 Finding(
                     file=self.file,
@@ -351,10 +417,27 @@ class _StaticAnalyzer(ast.NodeVisitor):
                     finding="Unsafe deserialization",
                     severity=Severity.HIGH,
                     evidence=f"{chain}() can execute arbitrary code when deserializing untrusted data.",
-                    recommendation="Use a safe data format such as JSON instead of pickle/marshal for untrusted input.",
+                    recommendation="Use a safe data format such as JSON instead of pickle/dill/joblib for untrusted input.",
                     source="deterministic:ast",
                 )
             )
+        elif chain == "torch.load":
+            has_weights_only = any(
+                kw.arg == "weights_only" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                for kw in node.keywords
+            )
+            if not has_weights_only:
+                self.findings.append(
+                    Finding(
+                        file=self.file,
+                        line=node.lineno,
+                        finding="Unsafe deserialization",
+                        severity=Severity.HIGH,
+                        evidence="torch.load() without weights_only=True uses pickle and can execute arbitrary code.",
+                        recommendation="Pass weights_only=True (on PyTorch >= 2.6.0) or use safetensors.",
+                        source="deterministic:ast",
+                    )
+                )
         elif chain == "yaml.unsafe_load":
             self.findings.append(
                 Finding(
@@ -389,7 +472,7 @@ class _StaticAnalyzer(ast.NodeVisitor):
                 )
 
     def _check_insecure_tempfile(self, node: ast.Call) -> None:
-        chain = _attr_chain(node.func)
+        chain = self._resolve_chain(node.func)
         if chain == "tempfile.mktemp":
             self.findings.append(
                 Finding(
@@ -402,6 +485,95 @@ class _StaticAnalyzer(ast.NodeVisitor):
                     source="deterministic:ast",
                 )
             )
+
+    def _check_tls_verification(self, node: ast.Call) -> None:
+        chain = self._resolve_chain(node.func)
+        if not chain:
+            return
+        if chain == "ssl._create_unverified_context":
+            self.findings.append(
+                Finding(
+                    file=self.file,
+                    line=node.lineno,
+                    finding="Disabled TLS Verification",
+                    severity=Severity.HIGH,
+                    evidence="ssl._create_unverified_context() disables TLS certificate validation.",
+                    recommendation="Use ssl.create_default_context() with valid CA verification.",
+                    source="deterministic:ast",
+                )
+            )
+            return
+        if chain.split(".")[0] in HTTP_CLIENT_MODULES:
+            for kw in node.keywords:
+                if kw.arg == "verify":
+                    rv, _ = self._resolve_expr(kw.value, node.lineno)
+                    if isinstance(rv, ast.Constant) and rv.value is False:
+                        self.findings.append(
+                            Finding(
+                                file=self.file,
+                                line=node.lineno,
+                                finding="Disabled TLS Verification",
+                                severity=Severity.HIGH,
+                                evidence=f"{chain}(..., verify=False) disables TLS certificate validation.",
+                                recommendation="Remove verify=False or pass a valid CA bundle path.",
+                                source="deterministic:ast",
+                            )
+                        )
+                        break
+
+    def _check_archive_and_template(self, node: ast.Call) -> None:
+        chain = self._resolve_chain(node.func)
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "extractall":
+            is_tarfile_call = bool(chain and ("tar" in chain.lower() or chain.startswith("tarfile.")))
+            if not is_tarfile_call and isinstance(node.func.value, ast.Call):
+                inner_chain = self._resolve_chain(node.func.value.func)
+                is_tarfile_call = bool(inner_chain and inner_chain.startswith("tarfile."))
+            if is_tarfile_call:
+                has_filter = any(kw.arg == "filter" for kw in node.keywords)
+                if not has_filter:
+                    self.findings.append(
+                        Finding(
+                            file=self.file,
+                            line=node.lineno,
+                            finding="Tar Slip / Unsafe Archive Extraction",
+                            severity=Severity.HIGH,
+                            evidence="tarfile extractall() without filter='data' allows path traversal during archive extraction.",
+                            recommendation="Pass filter='data' (PEP 706) when calling tarfile extractall().",
+                            source="deterministic:ast",
+                        )
+                    )
+        if not chain:
+            return
+        if chain == "jinja2.Environment":
+            for kw in node.keywords:
+                if kw.arg == "autoescape":
+                    rv, _ = self._resolve_expr(kw.value, node.lineno)
+                    if isinstance(rv, ast.Constant) and rv.value is False:
+                        self.findings.append(
+                            Finding(
+                                file=self.file,
+                                line=node.lineno,
+                                finding="Disabled Template Autoescape",
+                                severity=Severity.HIGH,
+                                evidence="jinja2.Environment(autoescape=False) disables XSS escaping.",
+                                recommendation="Enable autoescape=True or jinja2.select_autoescape().",
+                                source="deterministic:ast",
+                            )
+                        )
+        elif chain == "flask.render_template_string" and node.args:
+            arg_node, _ = self._resolve_expr(node.args[0], node.lineno)
+            if not self._is_static_expr(arg_node):
+                self.findings.append(
+                    Finding(
+                        file=self.file,
+                        line=node.lineno,
+                        finding="Server-Side Template Injection",
+                        severity=Severity.HIGH,
+                        evidence="Dynamic string passed to flask.render_template_string() enables SSTI/RCE.",
+                        recommendation="Render a static template file via render_template() with context variables.",
+                        source="deterministic:ast",
+                    )
+                )
 
 
 def scan_python(file: str, source: str) -> list[Finding]:
@@ -432,8 +604,20 @@ def _scan_python_ast(file: str, source: str, tree: ast.AST) -> list[Finding]:
     findings = analyzer.findings
     lines = source.splitlines()
 
-    # Hard-coded secrets: context-aware regex + placeholder filtering.
+    # Hard-coded secrets & Trojan Source / Unicode Tag characters:
     for line_no, line in enumerate(lines, start=1):
+        if _TROJAN_OR_TAG_RE.search(line):
+            findings.append(
+                Finding(
+                    file=file,
+                    line=line_no,
+                    finding="Hidden Unicode / Trojan Source",
+                    severity=Severity.HIGH,
+                    evidence="Line contains invisible Unicode bidi override or Tag smuggling characters.",
+                    recommendation="Remove all bidirectional override and Unicode Tag characters from source code.",
+                    source="deterministic:regex",
+                )
+            )
         stripped = line.strip()
         if stripped.startswith("#"):
             continue
