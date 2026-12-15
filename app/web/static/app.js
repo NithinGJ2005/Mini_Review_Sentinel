@@ -38,10 +38,22 @@ document.querySelectorAll(".tab").forEach((btn) => {
   });
 });
 
+document.getElementById("target-input").addEventListener("input", (ev) => {
+  const val = ev.target.value.trim();
+  const modeSel = document.getElementById("target-type");
+  if (/^(https?:\/\/|git@|ssh:\/\/|git:\/\/)/i.test(val) && modeSel.value === "local") {
+    modeSel.value = "git_url";
+  }
+});
+
 document.getElementById("scan-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  const mode = document.getElementById("target-type").value;
+  let mode = document.getElementById("target-type").value;
   const target = document.getElementById("target-input").value.trim();
+  if (/^(https?:\/\/|git@|ssh:\/\/|git:\/\/)/i.test(target) && mode === "local") {
+    mode = "git_url";
+    document.getElementById("target-type").value = "git_url";
+  }
   const ref = document.getElementById("ref-input").value.trim() || null;
   const exclude = document.getElementById("exclude-input").value.split(",").map((s) => s.trim()).filter(Boolean);
   const use_llm = document.getElementById("use-llm").checked;
