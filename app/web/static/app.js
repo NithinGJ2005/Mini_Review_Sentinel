@@ -2,6 +2,7 @@ const state = {
   token: new URLSearchParams(window.location.search).get("token") || "",
   currentReview: null,
   compareIds: new Set(),
+  toastTimer: null,
 };
 
 function el(tag, cls, text) {
@@ -11,19 +12,36 @@ function el(tag, cls, text) {
   return node;
 }
 
+function showToast(msg) {
+  const toast = document.getElementById("toast");
+  toast.textContent = msg;
+  toast.classList.remove("hidden");
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => toast.classList.add("hidden"), 2400);
+}
+
+function copyText(text, label) {
+  if (!navigator.clipboard) return;
+  navigator.clipboard.writeText(text).then(() => showToast(`${label} copied to clipboard`));
+}
+
 async function initHealth() {
   const pill = document.getElementById("health-pill");
+  const dot = document.getElementById("status-dot");
   try {
     const resp = await fetch("/api/health");
     const data = await resp.json();
-    pill.textContent = `Ready | LLM: ${data.llm_configured ? "Gemini" : "Off"} | PDF: ${data.pdf_available ? "Yes" : "No"}`;
+    dot.classList.remove("offline");
+    pill.textContent = `Ready · LLM: ${data.llm_configured ? "Gemini" : "Off"} · PDF: ${data.pdf_available ? "Yes" : "No"}`;
     const llmBox = document.getElementById("use-llm");
+    const llmLabel = document.getElementById("llm-toggle-label");
     if (!data.llm_configured) {
       llmBox.checked = false;
       llmBox.disabled = true;
-      llmBox.parentElement.title = "Set GOOGLE_API_KEY in .env to enable Gemini contextual review";
+      llmLabel.title = "Set GOOGLE_API_KEY in .env to enable Gemini contextual review";
     }
   } catch {
+    dot.classList.add("offline");
     pill.textContent = "Backend unreachable";
   }
 }
@@ -46,6 +64,15 @@ document.getElementById("target-input").addEventListener("input", (ev) => {
   }
 });
 
+function setScanning(active) {
+  const btn = document.getElementById("run-btn");
+  const spinner = document.getElementById("run-spinner");
+  const label = document.getElementById("run-btn-label");
+  btn.disabled = active;
+  spinner.classList.toggle("hidden", !active);
+  label.textContent = active ? "Scanning…" : "Run Review";
+}
+
 document.getElementById("scan-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   let mode = document.getElementById("target-type").value;
@@ -59,9 +86,9 @@ document.getElementById("scan-form").addEventListener("submit", async (ev) => {
   const use_llm = document.getElementById("use-llm").checked;
 
   const prog = document.getElementById("sse-progress");
-  prog.classList.remove("hidden");
-  prog.textContent = "Starting review...";
-  document.getElementById("run-btn").disabled = true;
+  prog.classList.remove("hidden", "error");
+  prog.textContent = "Initializing security scan…";
+  setScanning(true);
 
   try {
     const resp = await fetch("/api/review", {
@@ -88,22 +115,33 @@ document.getElementById("scan-form").addEventListener("submit", async (ev) => {
     const sse = new EventSource(stream_url);
     sse.addEventListener("stage", (e) => {
       const d = JSON.parse(e.data);
-      prog.textContent = `Stage: ${d.stage}`;
+      const stageLabels = {
+        queued: "Queued…",
+        acquiring: "Acquiring repository…",
+        static_scan: "Running deterministic AST & regex analysis…",
+        llm_review: "Running contextual review…",
+        deciding: "Evaluating conflict policy…",
+        complete: "Finalizing report…",
+      };
+      prog.textContent = stageLabels[d.stage] || `Stage: ${d.stage}`;
     });
     sse.addEventListener("done", async (e) => {
       sse.close();
       const d = JSON.parse(e.data);
-      document.getElementById("run-btn").disabled = false;
+      setScanning(false);
       if (d.error) {
+        prog.classList.add("error");
         prog.textContent = `Error: ${d.error}`;
         return;
       }
-      prog.textContent = `Completed (${d.result.cached ? "cached" : "fresh"})`;
+      prog.textContent = `Review completed (${d.result.cached ? "served from cache" : "fresh scan"})`;
       await loadReviewDetail(d.result.review_id);
+      showToast("Security review completed");
     });
   } catch (err) {
+    prog.classList.add("error");
     prog.textContent = `Error: ${err.message}`;
-    document.getElementById("run-btn").disabled = false;
+    setScanning(false);
   }
 });
 
@@ -116,23 +154,27 @@ async function loadReviewDetail(reviewId) {
 }
 
 function renderDashboard(rev) {
+  document.getElementById("launcher-empty").classList.add("hidden");
   document.getElementById("dashboard").classList.remove("hidden");
+
   const targetLabel = rev.metadata?.target || "local";
   const fileCount = rev.metadata?.file_count ?? "—";
 
   const banner = document.getElementById("verdict-banner");
   banner.className = `verdict-banner v-${rev.decision}`;
-  const rightBox = el("span", "row align-center");
-  rightBox.style.marginBottom = "0";
-  const idSpan = el("span", "", `ID: ${rev.review_id.slice(0, 12)}`);
-  const copyIdBtn = el("button", "btn-sec", "Copy ID");
+
+  const left = el("div", "verdict-left");
+  left.appendChild(el("span", `verdict-pill vp-${rev.decision}`, `REVIEW ${rev.decision}`));
+  left.appendChild(el("span", "verdict-target", `Target: ${targetLabel}`));
+
+  const right = el("div", "verdict-right");
+  right.appendChild(el("span", "id-chip", `ID: ${rev.review_id.slice(0, 12)}`));
+  const copyIdBtn = el("button", "btn-sec btn-sm", "Copy ID");
   copyIdBtn.type = "button";
-  copyIdBtn.addEventListener("click", () => navigator.clipboard?.writeText(rev.review_id));
-  rightBox.append(idSpan, copyIdBtn);
-  banner.replaceChildren(
-    el("span", "", `${rev.decision} — Target: ${targetLabel}`),
-    rightBox
-  );
+  copyIdBtn.addEventListener("click", () => copyText(rev.review_id, "Review ID"));
+  right.appendChild(copyIdBtn);
+
+  banner.replaceChildren(left, right);
 
   const counts = { HIGH: 0, MEDIUM: 0, LOW: 0 };
   const stacked = {
@@ -148,9 +190,9 @@ function renderDashboard(rev) {
     fileCounts[f.file] = (fileCounts[f.file] || 0) + 1;
   }
 
+  const staticKpi = makeKpi("Static Risk", rev.static_risk, `sev-${rev.static_risk}`);
   const llmVal = rev.llm_available ? rev.llm_risk : "OFF / N/A";
-  const llmKpi = makeKpi("LLM Risk", llmVal);
-  if (!rev.llm_available) llmKpi.querySelector(".kpi-val").classList.add("kpi-muted");
+  const llmKpi = makeKpi("LLM Risk", llmVal, rev.llm_available ? `sev-${rev.llm_risk}` : "kpi-muted");
 
   const statusKpi = el("div", "kpi");
   statusKpi.appendChild(el("div", "kpi-label", "Run Status"));
@@ -160,9 +202,9 @@ function renderDashboard(rev) {
 
   const kpi = document.getElementById("kpi-grid");
   kpi.replaceChildren(
-    makeKpi("Static Risk", rev.static_risk),
+    staticKpi,
     llmKpi,
-    makeKpi("Findings (H/M/L)", `${counts.HIGH} / ${counts.MEDIUM} / ${counts.LOW}`),
+    makeKpi("Findings (H / M / L)", `${counts.HIGH} / ${counts.MEDIUM} / ${counts.LOW}`),
     makeKpi("Files Scanned", `${fileCount}`),
     statusKpi
   );
@@ -174,23 +216,23 @@ function renderDashboard(rev) {
   const sortedFiles = Object.entries(fileCounts).sort((a, b) => b[1] - a[1]).slice(0, 10);
   if (!sortedFiles.length) {
     const tr = el("tr");
-    tr.appendChild(el("td", "", "No findings"));
-    tr.appendChild(el("td", "", "0"));
+    tr.appendChild(el("td", "", "No findings reported"));
+    tr.appendChild(el("td", "num-col", "0"));
     tbody.appendChild(tr);
   } else {
     for (const [fn, cnt] of sortedFiles) {
       const tr = el("tr");
-      tr.appendChild(el("td", "", fn));
-      tr.appendChild(el("td", "", cnt));
+      tr.appendChild(el("td", "mono", fn));
+      tr.appendChild(el("td", "num-col", cnt));
       tbody.appendChild(tr);
     }
   }
 }
 
-function makeKpi(label, val) {
+function makeKpi(label, val, extraCls) {
   const box = el("div", "kpi");
   box.appendChild(el("div", "kpi-label", label));
-  box.appendChild(el("div", "kpi-val", val));
+  box.appendChild(el("div", extraCls ? `kpi-val ${extraCls}` : "kpi-val", val));
   return box;
 }
 
@@ -203,11 +245,10 @@ function renderSvgChart(stacked) {
   };
   const maxV = Math.max(1, totals.HIGH, totals.MEDIUM, totals.LOW);
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("viewBox", "0 0 380 110");
+  svg.setAttribute("viewBox", "0 0 380 112");
   svg.setAttribute("width", "100%");
 
-  // Legend
-  const legItems = [["Static", "#38bdf8", 95], ["LLM", "#a855f7", 165]];
+  const legItems = [["Static", "#0F9D83", 95], ["LLM", "#6366F1", 165]];
   for (const [name, fill, x] of legItems) {
     const lr = document.createElementNS("http://www.w3.org/2000/svg", "rect");
     lr.setAttribute("x", String(x));
@@ -217,47 +258,48 @@ function renderSvgChart(stacked) {
     lr.setAttribute("rx", "2");
     lr.setAttribute("fill", fill);
     const lt = document.createElementNS("http://www.w3.org/2000/svg", "text");
-    lt.setAttribute("x", String(x + 14));
+    lt.setAttribute("x", String(x + 15));
     lt.setAttribute("y", "11");
-    lt.setAttribute("fill", "#94a3b8");
-    lt.setAttribute("font-size", "10");
+    lt.setAttribute("fill", "#737B87");
+    lt.setAttribute("font-size", "10.5");
     lt.textContent = name;
     svg.append(lr, lt);
   }
 
   const rows = [
-    ["HIGH", stacked.HIGH, 24],
-    ["MEDIUM", stacked.MEDIUM, 52],
-    ["LOW", stacked.LOW, 80],
+    ["HIGH", stacked.HIGH, "#DC4545", 24],
+    ["MEDIUM", stacked.MEDIUM, "#D99A32", 54],
+    ["LOW", stacked.LOW, "#475569", 84],
   ];
-  for (const [lbl, counts, y] of rows) {
+  for (const [lbl, counts, staticColor, y] of rows) {
     const total = counts.static + counts.llm;
     const t = document.createElementNS("http://www.w3.org/2000/svg", "text");
     t.setAttribute("x", "0");
     t.setAttribute("y", String(y + 12));
-    t.setAttribute("fill", "#cbd5e1");
+    t.setAttribute("fill", "#20242B");
     t.setAttribute("font-size", "11");
+    t.setAttribute("font-weight", "600");
     t.textContent = `${lbl} (${total})`;
 
     const track = document.createElementNS("http://www.w3.org/2000/svg", "rect");
     track.setAttribute("x", "95");
     track.setAttribute("y", String(y));
-    track.setAttribute("width", "260");
+    track.setAttribute("width", "265");
     track.setAttribute("height", "16");
-    track.setAttribute("rx", "3");
-    track.setAttribute("fill", "#0f172a");
+    track.setAttribute("rx", "4");
+    track.setAttribute("fill", "#F1F5F9");
     svg.append(t, track);
 
     let curX = 95;
-    for (const [key, fill] of [["static", "#38bdf8"], ["llm", "#a855f7"]]) {
+    for (const [key, fill] of [["static", staticColor], ["llm", "#6366F1"]]) {
       if (counts[key] > 0) {
-        const w = Math.max(4, Math.round((counts[key] / maxV) * 260));
+        const w = Math.max(6, Math.round((counts[key] / maxV) * 265));
         const r = document.createElementNS("http://www.w3.org/2000/svg", "rect");
         r.setAttribute("x", String(curX));
         r.setAttribute("y", String(y));
         r.setAttribute("width", String(w));
         r.setAttribute("height", "16");
-        r.setAttribute("rx", "3");
+        r.setAttribute("rx", "4");
         r.setAttribute("fill", fill);
         svg.appendChild(r);
         curX += w;
@@ -275,13 +317,21 @@ document.querySelectorAll("[data-export]").forEach((btn) => {
   });
 });
 
+function renderDetailEmpty(message) {
+  const pane = document.getElementById("finding-detail");
+  const wrap = el("div", "empty-card");
+  wrap.appendChild(el("div", "empty-title", "No finding selected"));
+  wrap.appendChild(el("div", "empty-desc", message));
+  pane.replaceChildren(wrap);
+}
+
 function renderFindings() {
   const list = document.getElementById("findings-list");
-  const detail = document.getElementById("finding-detail");
   const counter = document.getElementById("findings-count");
   list.replaceChildren();
   if (!state.currentReview) {
-    counter.textContent = "";
+    counter.textContent = "0 findings";
+    renderDetailEmpty("Run a review or select a scan from History & Diff to inspect vulnerabilities.");
     return;
   }
 
@@ -300,16 +350,21 @@ function renderFindings() {
 
   counter.textContent = `${filtered.length} of ${total} findings`;
   if (!filtered.length) {
-    list.appendChild(el("p", "", "No matching findings."));
-    detail.textContent = "No findings match the active filters.";
+    const empty = el("div", "empty-card");
+    empty.appendChild(el("div", "empty-title", "No matching findings"));
+    empty.appendChild(el("div", "empty-desc", "Try clearing your search query or severity filter."));
+    list.appendChild(empty);
+    renderDetailEmpty("No findings match the current filters.");
     return;
   }
 
   const renderItem = (f, idx) => {
     const item = el("div", "finding-item" + (idx === 0 ? " selected" : ""));
-    item.appendChild(el("span", `pill sev-${f.severity}`, f.severity));
-    item.appendChild(el("strong", "", f.finding));
-    item.appendChild(el("div", "", `${f.file}:${f.line} (${f.source})`));
+    const top = el("div", "finding-row-top");
+    top.appendChild(el("span", `pill sev-${f.severity}`, f.severity));
+    top.appendChild(el("span", "finding-title", f.finding));
+    item.appendChild(top);
+    item.appendChild(el("div", "finding-meta", `${f.file}:${f.line} · ${f.source}`));
     item.addEventListener("click", () => {
       list.querySelectorAll(".finding-item").forEach((n) => n.classList.remove("selected"));
       item.classList.add("selected");
@@ -341,27 +396,48 @@ function renderFindings() {
 
 function showFindingDetail(f) {
   const pane = document.getElementById("finding-detail");
-  const title = el("h3", "", `${f.finding} (${f.file}:${f.line})`);
-  const meta = el("p", "", `Severity: ${f.severity} | Source: ${f.source} | Decision: ${f.decision}`);
-  const evLbl = el("strong", "", "Evidence");
-  const evPre = el("pre", "code-box", f.evidence);
-  const recLbl = el("strong", "", "Recommendation");
-  const recP = el("p", "", f.recommendation);
 
-  const actions = el("div", "row");
-  const copyBtn = el("button", "btn-sec", "Copy Recommendation");
-  copyBtn.addEventListener("click", () => navigator.clipboard?.writeText(f.recommendation));
-  const supBtn = el("button", "btn-sec", "Copy Ignore Comment");
-  supBtn.addEventListener("click", () => navigator.clipboard?.writeText(`# sentinel: ignore ${f.finding} - justified exception`));
-  actions.append(copyBtn, supBtn);
+  const header = el("div", "detail-header");
+  const titleRow = el("div", "detail-title-row");
+  titleRow.appendChild(el("span", `pill sev-${f.severity}`, f.severity));
+  titleRow.appendChild(el("h2", "detail-title", f.finding));
+  header.appendChild(titleRow);
+  header.appendChild(el("div", "detail-loc", `${f.file}:${f.line} · Source: ${f.source} · Decision: ${f.decision}`));
 
-  const parts = [title, meta, evLbl, evPre, recLbl, recP, actions];
+  const evSec = el("div", "detail-section");
+  evSec.appendChild(el("div", "detail-label", "Evidence"));
+  evSec.appendChild(el("pre", "code-box", f.evidence));
+
+  const parts = [header, evSec];
+
   const snip = state.currentReview?.snippets?.[`${f.file}:${f.line}`];
   if (snip) {
-    parts.push(el("strong", "", "Source Snippet"));
-    const codeText = snip.lines.map((ln, idx) => `${String(snip.start + idx).padStart(4, " ")} | ${ln}`).join("\n");
-    parts.push(el("pre", "code-box", codeText));
+    const snipSec = el("div", "detail-section");
+    snipSec.appendChild(el("div", "detail-label", "Code Snippet"));
+    const codeText = snip.lines.map((ln, idx) => {
+      const lnNum = snip.start + idx;
+      const marker = lnNum === f.line ? ">" : " ";
+      return `${marker} ${String(lnNum).padStart(4, " ")} | ${ln}`;
+    }).join("\n");
+    snipSec.appendChild(el("pre", "code-box", codeText));
+    parts.push(snipSec);
   }
+
+  const recSec = el("div", "detail-section");
+  recSec.appendChild(el("div", "detail-label", "Recommended Remediation"));
+  recSec.appendChild(el("p", "detail-text", f.recommendation));
+  parts.push(recSec);
+
+  const actions = el("div", "detail-actions");
+  const copyBtn = el("button", "btn-sec", "Copy Remediation");
+  copyBtn.type = "button";
+  copyBtn.addEventListener("click", () => copyText(f.recommendation, "Remediation"));
+  const supBtn = el("button", "btn-sec", "Copy Ignore Comment");
+  supBtn.type = "button";
+  supBtn.addEventListener("click", () => copyText(`# sentinel: ignore[${f.finding.toUpperCase()}] justified exception`, "Ignore comment"));
+  actions.append(copyBtn, supBtn);
+  parts.push(actions);
+
   pane.replaceChildren(...parts);
 }
 
@@ -382,6 +458,16 @@ async function loadHistory() {
   const tbody = document.getElementById("history-body");
   tbody.replaceChildren();
   updateCompareButton();
+
+  if (!data.items.length) {
+    const tr = el("tr");
+    const td = el("td", "", "No previous reviews recorded yet.");
+    td.colSpan = 6;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+
   for (const item of data.items) {
     const tr = el("tr");
     const cb = document.createElement("input");
@@ -392,17 +478,24 @@ async function loadHistory() {
       else state.compareIds.delete(item.review_id);
       updateCompareButton();
     });
-    const tdCb = el("td");
+    const tdCb = el("td", "chk-col");
     tdCb.appendChild(cb);
     tr.appendChild(tdCb);
+
     tr.appendChild(el("td", "", new Date(item.created_at * 1000).toLocaleString()));
-    tr.appendChild(el("td", "", item.target));
-    tr.appendChild(el("td", `dec-${item.decision}`, item.decision));
-    tr.appendChild(el("td", "", `${item.counts.high} / ${item.counts.medium} / ${item.counts.low}`));
-    const linkBtn = el("button", "btn-sec", item.review_id.slice(0, 12));
+    tr.appendChild(el("td", "mono", item.target));
+
+    const tdDec = el("td");
+    tdDec.appendChild(el("span", `verdict-pill vp-${item.decision}`, item.decision));
+    tr.appendChild(tdDec);
+
+    tr.appendChild(el("td", "mono", `${item.counts.high} / ${item.counts.medium} / ${item.counts.low}`));
+
+    const linkBtn = el("button", "btn-sec btn-sm mono", item.review_id.slice(0, 12));
+    linkBtn.type = "button";
     linkBtn.addEventListener("click", async () => {
       await loadReviewDetail(item.review_id);
-      document.querySelector('[data-tab="launcher"]').click();
+      document.querySelector('.tab[data-tab="launcher"]').click();
     });
     const tdId = el("td");
     tdId.appendChild(linkBtn);
@@ -411,21 +504,40 @@ async function loadHistory() {
   }
 }
 
-document.getElementById("refresh-history").addEventListener("click", loadHistory);
+document.getElementById("refresh-history").addEventListener("click", () => {
+  loadHistory();
+  showToast("Review history refreshed");
+});
+
 document.getElementById("compare-btn").addEventListener("click", async () => {
   const [baseId, headId] = Array.from(state.compareIds);
   const resp = await fetch(`/api/reviews/compare?base_id=${baseId}&head_id=${headId}`);
   const diff = await resp.json();
   const box = document.getElementById("compare-result");
   box.classList.remove("hidden");
-  box.replaceChildren(
-    el("h3", "", `Diff: ${diff.decision_delta.from} -> ${diff.decision_delta.to}`),
-    el("p", "", `Introduced (+${diff.added.length}) | Resolved (-${diff.fixed.length}) | Unchanged (=${diff.persistent.length})`)
+
+  const hdr = el("div", "section-head");
+  hdr.appendChild(el("h2", "section-title", `Comparison: ${diff.decision_delta.from} → ${diff.decision_delta.to}`));
+  hdr.appendChild(el("span", "id-chip", `${baseId.slice(0, 8)} vs ${headId.slice(0, 8)}`));
+
+  const grid = el("div", "diff-grid");
+  const mkStat = (lbl, val, cls) => {
+    const s = el("div", "diff-stat");
+    s.appendChild(el("div", "kpi-label", lbl));
+    s.appendChild(el("div", `kpi-val ${cls}`, val));
+    return s;
+  };
+  grid.append(
+    mkStat("Introduced", `+${diff.added.length}`, diff.added.length ? "sev-HIGH" : ""),
+    mkStat("Resolved", `-${diff.fixed.length}`, diff.fixed.length ? "sev-LOW" : ""),
+    mkStat("Unchanged", `=${diff.persistent.length}`, "")
   );
+  box.replaceChildren(hdr, grid);
 });
 
 async function initApp() {
   await initHealth();
+  renderFindings();
   const params = new URLSearchParams(window.location.search);
   const rid = params.get("review_id");
   const tab = params.get("tab");
