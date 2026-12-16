@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Mini ReviewSentinel — Security Code Review</title>
+  <title>Mini ReviewSentinel — Code Security Under the Microscope</title>
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
     <div class="topbar-inner">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#171717" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
             <path d="m9 12 2 2 4-4"/>
           </svg>
@@ -27,7 +27,7 @@
 
       <div class="status-wrap">
         <span id="status-dot" class="status-dot"></span>
-        <span id="health-pill" class="health-pill">Checking backend…</span>
+        <span id="health-pill" class="health-pill">Checking…</span>
       </div>
     </div>
   </header>
@@ -35,14 +35,27 @@
   <main class="container">
     <!-- PAGE 1: SCAN & DASHBOARD -->
     <section id="tab-launcher" class="panel active">
-      <form id="scan-form" class="card launcher-card">
-        <div class="card-header">
-          <div>
-            <h1 class="page-title">Scan &amp; Dashboard</h1>
-            <p class="page-subtitle">Run deterministic AST and contextual security analysis on local repositories, Git diffs, or remote URLs.</p>
-          </div>
+      <div class="hero">
+        <div class="hero-copy">
+          <h1 class="hero-title">Your code.<br>Under the <span class="hl-mint">microscope.</span></h1>
+          <p class="hero-subtitle">Find vulnerabilities. Understand risks. Build safer software.</p>
         </div>
+        <div class="hero-art" aria-hidden="true">
+          <svg width="150" height="106" viewBox="0 0 150 106" fill="none">
+            <!-- Sparkles -->
+            <path d="M22 18l3 7 7 3-7 3-3 7-3-7-7-3 7-3 3-7z" fill="#FF7185" stroke="#171717" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M128 14l2.5 5.5 5.5 2.5-5.5 2.5-2.5 5.5-2.5-5.5-5.5-2.5 5.5-2.5 2.5-5.5z" fill="#FFF2D6" stroke="#171717" stroke-width="1.8" stroke-linejoin="round"/>
+            <!-- Code bracket card -->
+            <rect x="38" y="24" width="76" height="62" rx="8" fill="#FFFFFF" stroke="#171717" stroke-width="2.2"/>
+            <path d="M58 47l-8 8 8 8M94 47l8 8-8 8M80 43l-8 24" stroke="#171717" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            <!-- Shield badge -->
+            <path d="M114 52l16 6v12c0 10-7 17-16 21-9-4-16-11-16-21V58l16-6z" fill="#9BEBC4" stroke="#171717" stroke-width="2.2" stroke-linejoin="round"/>
+            <path d="M108 71l4 4 9-9" stroke="#171717" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+      </div>
 
+      <form id="scan-form" class="launcher-panel">
         <div class="form-grid">
           <label class="field col-mode">
             <span class="field-label">Scan Mode</span>
@@ -54,7 +67,7 @@
           </label>
 
           <label class="field col-target">
-            <span class="field-label">Target Path or Repository URL</span>
+            <span class="field-label">Target Path or Git Repository URL</span>
             <input id="target-input" class="control mono" type="text" placeholder="e.g. C:\path\to\project or https://github.com/org/repo.git" required>
           </label>
 
@@ -87,22 +100,24 @@
         <div id="sse-progress" class="progress-bar hidden" role="status" aria-live="polite"></div>
       </form>
 
-      <div id="launcher-empty" class="card empty-card">
-        <div class="empty-icon" aria-hidden="true">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+      <div id="launcher-empty" class="box empty-card">
+        <div class="empty-art" aria-hidden="true">
+          <svg width="58" height="58" viewBox="0 0 64 64" fill="none">
+            <circle cx="28" cy="28" r="16" fill="#9BEBC4" stroke="#171717" stroke-width="2.4"/>
+            <path d="M40 40l14 14" stroke="#171717" stroke-width="3.5" stroke-linecap="round"/>
+            <path d="M52 10l2 5 5 2-5 2-2 5-2-5-5-2 5-2 2-5z" fill="#FF7185" stroke="#171717" stroke-width="1.6"/>
           </svg>
         </div>
-        <div class="empty-title">No active review loaded</div>
-        <div class="empty-desc">Enter a local directory, file path, or Git repository URL above to start a security review, or open a past scan from <strong>History &amp; Diff</strong>.</div>
+        <div class="empty-title">Ready to inspect your codebase</div>
+        <div class="empty-desc">Paste a local directory, file path, or GitHub URL in the yellow panel above and hit <strong>Run Review</strong>, or open a past scan from <strong>History &amp; Diff</strong>.</div>
       </div>
 
       <div id="dashboard" class="hidden">
         <div id="verdict-banner" class="verdict-banner"></div>
-        <div id="kpi-grid" class="kpi-grid"></div>
+        <div id="kpi-grid" class="kpi-strip"></div>
 
         <div class="grid-2">
-          <div class="card">
+          <div class="box">
             <div class="section-head">
               <h2 class="section-title">Severity by Source</h2>
               <span class="section-hint">Static AST/Regex vs. LLM</span>
@@ -110,10 +125,10 @@
             <div id="svg-chart" class="chart-box"></div>
           </div>
 
-          <div class="card">
+          <div class="box">
             <div class="section-head">
               <h2 class="section-title">Top Affected Files</h2>
-              <span class="section-hint">Highest finding density</span>
+              <span class="section-hint">Finding density</span>
             </div>
             <table class="tbl">
               <thead>
@@ -124,9 +139,9 @@
           </div>
         </div>
 
-        <div class="card export-bar">
+        <div class="box export-bar">
           <div class="export-label">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#171717" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
             </svg>
             <span>Export Report</span>
@@ -147,12 +162,14 @@
       <div class="page-head">
         <div>
           <h1 class="page-title">Findings Explorer</h1>
-          <p class="page-subtitle">Inspect security vulnerabilities, code context, and recommended remediations.</p>
+          <p class="page-subtitle">Every vulnerability has a story. Inspect the evidence.</p>
         </div>
-        <span id="findings-count" class="count-pill"></span>
+        <div class="head-actions">
+          <span id="findings-count" class="count-badge">0 findings</span>
+        </div>
       </div>
 
-      <div class="card filter-bar">
+      <div class="box filter-bar">
         <select id="filter-sev" class="control filter-select" aria-label="Filter by severity">
           <option value="">All Severities</option>
           <option value="HIGH">High</option>
@@ -174,7 +191,7 @@
         </select>
 
         <div class="search-wrap">
-          <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#171717" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
           </svg>
           <input id="filter-text" class="control search-input" type="text" placeholder="Search file path, rule name, or evidence…">
@@ -182,8 +199,8 @@
       </div>
 
       <div class="split-pane">
-        <div id="findings-list" class="card list-pane"></div>
-        <div id="finding-detail" class="card detail-pane"></div>
+        <div id="findings-list" class="box list-pane"></div>
+        <div id="finding-detail" class="box detail-pane"></div>
       </div>
     </section>
 
@@ -192,7 +209,7 @@
       <div class="page-head">
         <div>
           <h1 class="page-title">Review History</h1>
-          <p class="page-subtitle">Track previous security reviews and compare changes over time.</p>
+          <p class="page-subtitle">Your security reviews, all in one place.</p>
         </div>
         <div class="head-actions">
           <button id="refresh-history" type="button" class="btn-sec">Refresh</button>
@@ -200,7 +217,7 @@
         </div>
       </div>
 
-      <div class="card table-card">
+      <div class="box table-box">
         <table class="tbl history-tbl">
           <thead>
             <tr>
@@ -216,7 +233,7 @@
         </table>
       </div>
 
-      <div id="compare-result" class="card hidden"></div>
+      <div id="compare-result" class="box hidden"></div>
     </section>
   </main>
 

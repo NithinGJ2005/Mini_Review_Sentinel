@@ -248,59 +248,66 @@ function renderSvgChart(stacked) {
   svg.setAttribute("viewBox", "0 0 380 112");
   svg.setAttribute("width", "100%");
 
-  const legItems = [["Static", "#0F9D83", 95], ["LLM", "#6366F1", 165]];
+  const legItems = [["Static", "#159B72", 95], ["LLM", "#FF7185", 165]];
   for (const [name, fill, x] of legItems) {
     const lr = document.createElementNS("http://www.w3.org/2000/svg", "rect");
     lr.setAttribute("x", String(x));
     lr.setAttribute("y", "2");
-    lr.setAttribute("width", "10");
-    lr.setAttribute("height", "10");
+    lr.setAttribute("width", "11");
+    lr.setAttribute("height", "11");
     lr.setAttribute("rx", "2");
     lr.setAttribute("fill", fill);
+    lr.setAttribute("stroke", "#171717");
+    lr.setAttribute("stroke-width", "1.5");
     const lt = document.createElementNS("http://www.w3.org/2000/svg", "text");
-    lt.setAttribute("x", String(x + 15));
+    lt.setAttribute("x", String(x + 16));
     lt.setAttribute("y", "11");
-    lt.setAttribute("fill", "#737B87");
+    lt.setAttribute("fill", "#111111");
     lt.setAttribute("font-size", "10.5");
+    lt.setAttribute("font-weight", "700");
     lt.textContent = name;
     svg.append(lr, lt);
   }
 
   const rows = [
-    ["HIGH", stacked.HIGH, "#DC4545", 24],
-    ["MEDIUM", stacked.MEDIUM, "#D99A32", 54],
-    ["LOW", stacked.LOW, "#475569", 84],
+    ["HIGH", stacked.HIGH, "#F06A58", 24],
+    ["MEDIUM", stacked.MEDIUM, "#E7A83E", 54],
+    ["LOW", stacked.LOW, "#159B72", 84],
   ];
   for (const [lbl, counts, staticColor, y] of rows) {
     const total = counts.static + counts.llm;
     const t = document.createElementNS("http://www.w3.org/2000/svg", "text");
     t.setAttribute("x", "0");
-    t.setAttribute("y", String(y + 12));
-    t.setAttribute("fill", "#20242B");
+    t.setAttribute("y", String(y + 13));
+    t.setAttribute("fill", "#111111");
     t.setAttribute("font-size", "11");
-    t.setAttribute("font-weight", "600");
+    t.setAttribute("font-weight", "700");
     t.textContent = `${lbl} (${total})`;
 
     const track = document.createElementNS("http://www.w3.org/2000/svg", "rect");
     track.setAttribute("x", "95");
     track.setAttribute("y", String(y));
     track.setAttribute("width", "265");
-    track.setAttribute("height", "16");
+    track.setAttribute("height", "18");
     track.setAttribute("rx", "4");
-    track.setAttribute("fill", "#F1F5F9");
+    track.setAttribute("fill", "#FFF2D6");
+    track.setAttribute("stroke", "#171717");
+    track.setAttribute("stroke-width", "1.5");
     svg.append(t, track);
 
     let curX = 95;
-    for (const [key, fill] of [["static", staticColor], ["llm", "#6366F1"]]) {
+    for (const [key, fill] of [["static", staticColor], ["llm", "#FF7185"]]) {
       if (counts[key] > 0) {
-        const w = Math.max(6, Math.round((counts[key] / maxV) * 265));
+        const w = Math.max(8, Math.round((counts[key] / maxV) * 265));
         const r = document.createElementNS("http://www.w3.org/2000/svg", "rect");
         r.setAttribute("x", String(curX));
         r.setAttribute("y", String(y));
         r.setAttribute("width", String(w));
-        r.setAttribute("height", "16");
+        r.setAttribute("height", "18");
         r.setAttribute("rx", "4");
         r.setAttribute("fill", fill);
+        r.setAttribute("stroke", "#171717");
+        r.setAttribute("stroke-width", "1.5");
         svg.appendChild(r);
         curX += w;
       }
