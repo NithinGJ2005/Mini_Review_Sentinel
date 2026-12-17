@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import io
 import os
 from pathlib import Path
 import shutil
@@ -8,7 +9,10 @@ import stat
 import subprocess
 import tempfile
 from typing import Generator
+import urllib.error
 from urllib.parse import urlparse
+import urllib.request
+import zipfile
 
 
 class GitError(Exception):
@@ -260,6 +264,68 @@ def acquire_repository(
             safe_rmtree(temp_dir)
     else:
         yield Path(target), None
+
+
+@contextmanager
+def acquire_github_archive(
+    url: str,
+    ref: str | None = None,
+    max_zip_bytes: int = 20_000_000,
+) -> Generator[tuple[Path, Path], None, None]:
+    """
+    Pure-Python fallback for serverless environments (e.g. Vercel) without the git binary.
+    Downloads a public GitHub repository zipball safely with Zip-Slip containment.
+    """
+    validate_git_url(url)
+    parsed = urlparse(url.strip())
+    if parsed.scheme != "https" or parsed.netloc.lower() not in {"github.com", "www.github.com"}:
+        raise GitUnavailableError("Git executable was not found, and archive fallback only supports https://github.com/ URLs.")
+    parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if len(parts) < 2:
+        raise GitInvalidUrlError("Unable to clone repository: invalid repository URL.")
+    owner, repo = parts[0], parts[1].removesuffix(".git")
+    validated_ref = validate_git_ref(ref) if ref else "HEAD"
+
+    zip_url = f"https://api.github.com/repos/{owner}/{repo}/zipball/{validated_ref}"
+    req = urllib.request.Request(zip_url, headers={"User-Agent": "Mini-ReviewSentinel/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            raw = resp.read(max_zip_bytes + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (404, 403):
+            raise GitRepoNotFoundError("Unable to clone repository: repository not found or inaccessible.") from exc
+        raise GitCloneError(f"Unable to download GitHub archive: HTTP {exc.code}") from exc
+    except Exception as exc:
+        raise GitCloneError(f"Unable to download GitHub archive: {exc}") from exc
+
+    if len(raw) > max_zip_bytes:
+        raise GitCloneError("Unable to download GitHub archive: repository exceeds 20 MB serverless limit.")
+
+    temp_dir = tempfile.mkdtemp(prefix="review_sentinel_zip_")
+    extract_root = Path(temp_dir) / "repo"
+    extract_root.mkdir(parents=True, exist_ok=True)
+    resolved_root = extract_root.resolve()
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                # Skip symlinks inside zip archives (Unix mode 0120000).
+                if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                    continue
+                rel_parts = Path(info.filename).parts
+                if len(rel_parts) <= 1:
+                    continue
+                stripped_rel = Path(*rel_parts[1:])
+                dest = (resolved_root / stripped_rel).resolve()
+                if not dest.is_relative_to(resolved_root):
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+        yield extract_root, extract_root
+    finally:
+        safe_rmtree(temp_dir)
 
 
 def get_diff_python_files(repo_dir: Path | str, base_ref: str = "HEAD") -> list[str]:

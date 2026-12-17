@@ -13,7 +13,7 @@ import uuid
 from typing import Any
 
 from .config import load_config
-from .git_repo import GitError, acquire_repository, get_diff_python_files, is_git_url
+from .git_repo import GitError, GitUnavailableError, acquire_github_archive, acquire_repository, get_diff_python_files, is_git_url
 from .llm import GeminiLLM, UnavailableLLM
 from .reporting import format_result
 from .reporting_pdf import to_pdf_bytes
@@ -157,11 +157,20 @@ def create_app(
         if req.target_type == "git_url":
             if not is_git_url(req.target):
                 raise ValueError("Invalid Git URL")
-            with acquire_repository(req.target, ref=req.ref) as (repo_path, base_dir):
-                _update("static_scan")
-                py_files = collect_python_files([str(repo_path)], extra_excluded_dirs=extra_excl)
-                _update("llm_review")
-                result = engine.review_files(py_files, base_dir=str(base_dir) if base_dir else None)
+            try:
+                with acquire_repository(req.target, ref=req.ref) as (repo_path, base_dir):
+                    _update("static_scan")
+                    py_files = collect_python_files([str(repo_path)], extra_excluded_dirs=extra_excl)
+                    _update("llm_review")
+                    result = engine.review_files(py_files, base_dir=str(base_dir) if base_dir else None)
+            except GitUnavailableError:
+                if not is_hosted:
+                    raise
+                with acquire_github_archive(req.target, ref=req.ref) as (repo_path, base_dir):
+                    _update("static_scan")
+                    py_files = collect_python_files([str(repo_path)], extra_excluded_dirs=extra_excl)
+                    _update("llm_review")
+                    result = engine.review_files(py_files, base_dir=str(base_dir) if base_dir else None)
         else:
             target_path = resolve_workspace_target(req.target, root_path)
             _update("static_scan")
