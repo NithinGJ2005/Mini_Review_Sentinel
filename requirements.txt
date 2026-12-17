@@ -1,4 +1,8 @@
-# Core implementation uses the Python standard library only.
-# Optional live LLM integration:
-google-generativeai>=0.8.0
+# Core CLI/static analysis uses the Python standard library only.
+# Web UI & Vercel FastAPI deployment:
+fastapi>=0.115.0
+uvicorn>=0.30.0
+# Optional PDF & LLM integrations:
+reportlab>=4.0.4
+google-genai>=1.0.0
 pytest>=8.0.0

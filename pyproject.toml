@@ -22,3 +22,6 @@ reviewsentinel = "app.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["app*"]
+
+[tool.vercel]
+entrypoint = "app.server:app"

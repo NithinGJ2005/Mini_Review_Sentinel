@@ -64,6 +64,7 @@ def create_app(
     port: int = 8765,
     session_token: str | None = None,
     allow_testclient_host: bool = False,
+    hosted_mode: bool | None = None,
 ) -> Any:
     try:
         from fastapi import FastAPI, HTTPException, Query, Request, Response
@@ -72,12 +73,17 @@ def create_app(
     except ImportError as exc:
         raise RuntimeError("Web UI requires fastapi and uvicorn. Install with: pip install fastapi uvicorn") from exc
 
+    is_hosted = bool(os.getenv("VERCEL")) if hosted_mode is None else hosted_mode
+    effective_db = "/tmp/review_history.db" if is_hosted and db_path == "review_history.db" else db_path
     root_path: Path | None = Path(workspace_root).resolve() if workspace_root is not None else None
     token = session_token or secrets.token_urlsafe(32)
-    storage = ReviewStorage(db_path=db_path)
+    storage = ReviewStorage(db_path=effective_db)
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
     if allow_testclient_host:
         allowed_hosts.add("testserver")
+    vercel_url = os.getenv("VERCEL_URL")
+    if vercel_url:
+        allowed_hosts.add(vercel_url)
 
     jobs: dict[str, dict[str, Any]] = {}
     jobs_lock = threading.Lock()
@@ -86,10 +92,17 @@ def create_app(
 
     app = FastAPI(title="Mini ReviewSentinel UI", version="1.0.0")
 
+    def _is_allowed_host(host: str) -> bool:
+        if host in allowed_hosts:
+            return True
+        if is_hosted and (host.endswith(".vercel.app") or host == "localhost" or host.startswith("127.0.0.1")):
+            return True
+        return False
+
     @app.middleware("http")
     async def security_middleware(request: Request, call_next: Any) -> Response:
         host = request.headers.get("host", "")
-        if host not in allowed_hosts:
+        if not _is_allowed_host(host):
             return JSONResponse({"detail": "Forbidden Host header"}, status_code=403)
 
         sec_fetch = request.headers.get("sec-fetch-site", "").lower()
@@ -98,7 +111,10 @@ def create_app(
 
         if request.method == "POST":
             origin = request.headers.get("origin")
-            if origin and origin not in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}:
+            allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+            if is_hosted and host:
+                allowed_origins.update({f"https://{host}", f"http://{host}"})
+            if origin and origin not in allowed_origins:
                 return JSONResponse({"detail": "Forbidden Origin"}, status_code=403)
             hdr_tok = request.headers.get("x-sentinel-token")
             cookie_tok = request.cookies.get("sentinel_session")
@@ -131,7 +147,7 @@ def create_app(
 
         engine = ReviewEngine(
             llm,
-            db_path=db_path,
+            db_path=effective_db,
             max_file_bytes=cfg.max_file_bytes,
             max_total_bytes=cfg.max_total_bytes,
             max_files=cfg.max_files,
@@ -324,10 +340,22 @@ def create_app(
         @app.get("/")
         def index(tok: str | None = Query(default=None, alias="token")) -> FileResponse:
             resp = FileResponse(static_dir / "index.html")
-            if tok == token:
+            if tok == token or is_hosted:
                 resp.set_cookie("sentinel_session", token, httponly=True, samesite="strict")
             return resp
 
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
     return app
+
+
+try:
+    app = create_app(workspace_root=".", hosted_mode=bool(os.getenv("VERCEL")))
+except RuntimeError:
+    app = None
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("app.server:app", host="127.0.0.1", port=8765)
