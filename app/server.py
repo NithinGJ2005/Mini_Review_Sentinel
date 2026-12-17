@@ -155,10 +155,13 @@ def create_app(
 
         _update("acquiring")
         if req.target_type == "git_url":
-            if not is_git_url(req.target):
+            git_target = req.target.strip()
+            if git_target.lower().startswith(("github.com/", "www.github.com/", "gitlab.com/", "bitbucket.org/")):
+                git_target = "https://" + git_target
+            if not is_git_url(git_target):
                 raise ValueError("Invalid Git URL")
             try:
-                with acquire_repository(req.target, ref=req.ref) as (repo_path, base_dir):
+                with acquire_repository(git_target, ref=req.ref) as (repo_path, base_dir):
                     _update("static_scan")
                     py_files = collect_python_files([str(repo_path)], extra_excluded_dirs=extra_excl)
                     _update("llm_review")
@@ -166,7 +169,7 @@ def create_app(
             except GitUnavailableError:
                 if not is_hosted:
                     raise
-                with acquire_github_archive(req.target, ref=req.ref) as (repo_path, base_dir):
+                with acquire_github_archive(git_target, ref=req.ref) as (repo_path, base_dir):
                     _update("static_scan")
                     py_files = collect_python_files([str(repo_path)], extra_excluded_dirs=extra_excl)
                     _update("llm_review")
