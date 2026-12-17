@@ -349,10 +349,7 @@ def create_app(
     return app
 
 
-try:
-    app = create_app(workspace_root=".")
-except RuntimeError:
-    app = None
+app = create_app(workspace_root=".")
 
 
 if __name__ == "__main__":
