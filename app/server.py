@@ -116,10 +116,11 @@ def create_app(
                 allowed_origins.update({f"https://{host}", f"http://{host}"})
             if origin and origin not in allowed_origins:
                 return JSONResponse({"detail": "Forbidden Origin"}, status_code=403)
-            hdr_tok = request.headers.get("x-sentinel-token")
-            cookie_tok = request.cookies.get("sentinel_session")
-            if hdr_tok != token and cookie_tok != token:
-                return JSONResponse({"detail": "Missing or invalid session token"}, status_code=403)
+            if not is_hosted:
+                hdr_tok = request.headers.get("x-sentinel-token")
+                cookie_tok = request.cookies.get("sentinel_session")
+                if hdr_tok != token and cookie_tok != token:
+                    return JSONResponse({"detail": "Missing or invalid session token"}, status_code=403)
 
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = _CSP_HEADER
