@@ -1,5 +1,6 @@
 const state = {
   token: new URLSearchParams(window.location.search).get("token") || "",
+  hosted: false,
   currentReview: null,
   compareIds: new Set(),
   toastTimer: null,
@@ -31,6 +32,7 @@ async function initHealth() {
   try {
     const resp = await fetch("/api/health");
     const data = await resp.json();
+    state.hosted = Boolean(data.hosted);
     dot.classList.remove("offline");
     pill.textContent = `Ready · LLM: ${data.llm_configured ? "Gemini" : "Off"} · PDF: ${data.pdf_available ? "Yes" : "No"}`;
     const llmBox = document.getElementById("use-llm");
@@ -104,14 +106,24 @@ document.getElementById("scan-form").addEventListener("submit", async (ev) => {
         diff_only: mode === "diff",
         use_llm,
         exclude,
-        async_mode: true,
+        async_mode: !state.hosted,
       }),
     });
     if (!resp.ok) {
       const err = await resp.json();
       throw new Error(err.detail || "Review failed");
     }
-    const { stream_url } = await resp.json();
+    const body = await resp.json();
+    if (!body.stream_url) {
+      setScanning(false);
+      prog.textContent = `Review completed (${body.cached ? "served from cache" : "fresh scan"})`;
+      state.currentReview = body;
+      renderDashboard(body);
+      renderFindings();
+      showToast("Security review completed");
+      return;
+    }
+    const { stream_url } = body;
     const sse = new EventSource(stream_url);
     sse.addEventListener("stage", (e) => {
       const d = JSON.parse(e.data);

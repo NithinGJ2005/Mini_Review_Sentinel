@@ -191,7 +191,9 @@ def create_app(
         _update("deciding")
         storage.save_review(result, target=req.target, git_ref=req.ref, file_count=len(py_files))
         _update("complete")
-        return result.as_dict()
+        payload = result.as_dict()
+        payload["metadata"] = {"target": req.target, "git_ref": req.ref, "file_count": len(py_files)}
+        return payload
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -200,6 +202,7 @@ def create_app(
             "version": "1.0.0",
             "llm_configured": bool(os.getenv("GOOGLE_API_KEY")),
             "pdf_available": _pdf_available(),
+            "hosted": is_hosted,
             "workspace_root": str(root_path) if root_path is not None else "unrestricted (local loopback)",
         }
 
