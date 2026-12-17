@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,7 +12,7 @@ import subprocess
 import tempfile
 from typing import Generator
 import urllib.error
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 import urllib.request
 import zipfile
 
@@ -274,7 +276,8 @@ def acquire_github_archive(
 ) -> Generator[tuple[Path, Path], None, None]:
     """
     Pure-Python fallback for serverless environments (e.g. Vercel) without the git binary.
-    Streams a public GitHub repository zipball to /tmp and extracts only .py files safely.
+    Uses GitHub's recursive Trees API to fetch only .py files (ignoring large datasets/assets),
+    falling back to zipball streaming if the tree response is truncated.
     """
     validate_git_url(url)
     parsed = urlparse(url.strip())
@@ -286,16 +289,60 @@ def acquire_github_archive(
     owner, repo = parts[0], parts[1].removesuffix(".git")
     validated_ref = validate_git_ref(ref) if ref else "HEAD"
 
-    zip_url = f"https://api.github.com/repos/{owner}/{repo}/zipball/{validated_ref}"
-    req = urllib.request.Request(zip_url, headers={"User-Agent": "Mini-ReviewSentinel/1.0"})
-
     temp_dir = tempfile.mkdtemp(prefix="review_sentinel_zip_")
-    zip_path = Path(temp_dir) / "archive.zip"
     extract_root = Path(temp_dir) / "repo"
     extract_root.mkdir(parents=True, exist_ok=True)
     resolved_root = extract_root.resolve()
 
     try:
+        # 1. Fast path: GitHub Trees API (fetches only .py files, skips multi-GB datasets/images).
+        tree_url = f"https://api.github.com/repos/{owner}/{repo}/git/trees/{quote(validated_ref, safe='')}?recursive=1"
+        tree_req = urllib.request.Request(
+            tree_url,
+            headers={"User-Agent": "Mini-ReviewSentinel/1.0", "Accept": "application/vnd.github+json"},
+        )
+        tree_data = None
+        try:
+            with urllib.request.urlopen(tree_req, timeout=15) as resp:
+                tree_data = json.loads(resp.read(5_000_000).decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise GitRepoNotFoundError("Unable to clone repository: repository not found or inaccessible.") from exc
+        except Exception:
+            tree_data = None
+
+        if isinstance(tree_data, dict) and isinstance(tree_data.get("tree"), list) and not tree_data.get("truncated"):
+            py_items = [
+                item
+                for item in tree_data["tree"]
+                if item.get("type") == "blob"
+                and str(item.get("path", "")).endswith(".py")
+                and int(item.get("size") or 0) <= 1_048_576
+            ][:300]
+
+            def _fetch_py(item: dict[str, object]) -> None:
+                rel_str = str(item["path"])
+                dest = (resolved_root / rel_str).resolve()
+                if not dest.is_relative_to(resolved_root):
+                    return
+                raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{quote(validated_ref, safe='')}/{quote(rel_str, safe='/')}"
+                r = urllib.request.Request(raw_url, headers={"User-Agent": "Mini-ReviewSentinel/1.0"})
+                with urllib.request.urlopen(r, timeout=15) as resp:
+                    data = resp.read(1_048_577)
+                if len(data) <= 1_048_576:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(data)
+
+            if py_items:
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    list(pool.map(_fetch_py, py_items))
+            yield extract_root, extract_root
+            return
+
+        # 2. Fallback: stream zipball to /tmp and extract only .py files.
+        zip_url = f"https://api.github.com/repos/{owner}/{repo}/zipball/{quote(validated_ref, safe='')}"
+        req = urllib.request.Request(zip_url, headers={"User-Agent": "Mini-ReviewSentinel/1.0"})
+        zip_path = Path(temp_dir) / "archive.zip"
         total_read = 0
         try:
             with urllib.request.urlopen(req, timeout=25) as resp, open(zip_path, "wb") as zout:
@@ -324,7 +371,6 @@ def acquire_github_archive(
                     continue
                 if info.file_size > 2_000_000:
                     continue
-                # Skip symlinks inside zip archives (Unix mode 0120000).
                 if (info.external_attr >> 16) & 0o170000 == 0o120000:
                     continue
                 rel_parts = Path(info.filename).parts
