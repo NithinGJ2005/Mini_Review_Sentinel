@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import tempfile
 import threading
 import uuid
 from typing import Any
@@ -73,8 +74,9 @@ def create_app(
     except ImportError as exc:
         raise RuntimeError("Web UI requires fastapi and uvicorn. Install with: pip install fastapi uvicorn") from exc
 
-    is_hosted = bool(os.getenv("VERCEL")) if hosted_mode is None else hosted_mode
-    effective_db = "/tmp/review_history.db" if is_hosted and db_path == "review_history.db" else db_path
+    is_serverless = any(os.getenv(k) for k in ("VERCEL", "VERCEL_ENV", "VERCEL_URL", "AWS_LAMBDA_FUNCTION_NAME"))
+    is_hosted = (is_serverless or not os.access(".", os.W_OK)) if hosted_mode is None else hosted_mode
+    effective_db = str(Path(tempfile.gettempdir()) / "review_history.db") if (is_hosted or not os.access(".", os.W_OK)) and db_path == "review_history.db" else db_path
     root_path: Path | None = Path(workspace_root).resolve() if workspace_root is not None else None
     token = session_token or secrets.token_urlsafe(32)
     storage = ReviewStorage(db_path=effective_db)
@@ -93,11 +95,9 @@ def create_app(
     app = FastAPI(title="Mini ReviewSentinel UI", version="1.0.0")
 
     def _is_allowed_host(host: str) -> bool:
-        if host in allowed_hosts:
-            return True
-        if is_hosted and (host.endswith(".vercel.app") or host == "localhost" or host.startswith("127.0.0.1")):
-            return True
-        return False
+        if is_hosted:
+            return bool(host)
+        return host in allowed_hosts
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next: Any) -> Response:
@@ -350,7 +350,7 @@ def create_app(
 
 
 try:
-    app = create_app(workspace_root=".", hosted_mode=bool(os.getenv("VERCEL")))
+    app = create_app(workspace_root=".")
 except RuntimeError:
     app = None
 
