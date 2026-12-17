@@ -270,11 +270,11 @@ def acquire_repository(
 def acquire_github_archive(
     url: str,
     ref: str | None = None,
-    max_zip_bytes: int = 20_000_000,
+    max_zip_bytes: int = 60_000_000,
 ) -> Generator[tuple[Path, Path], None, None]:
     """
     Pure-Python fallback for serverless environments (e.g. Vercel) without the git binary.
-    Downloads a public GitHub repository zipball safely with Zip-Slip containment.
+    Streams a public GitHub repository zipball to /tmp and extracts only .py files safely.
     """
     validate_git_url(url)
     parsed = urlparse(url.strip())
@@ -288,27 +288,41 @@ def acquire_github_archive(
 
     zip_url = f"https://api.github.com/repos/{owner}/{repo}/zipball/{validated_ref}"
     req = urllib.request.Request(zip_url, headers={"User-Agent": "Mini-ReviewSentinel/1.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            raw = resp.read(max_zip_bytes + 1)
-    except urllib.error.HTTPError as exc:
-        if exc.code in (404, 403):
-            raise GitRepoNotFoundError("Unable to clone repository: repository not found or inaccessible.") from exc
-        raise GitCloneError(f"Unable to download GitHub archive: HTTP {exc.code}") from exc
-    except Exception as exc:
-        raise GitCloneError(f"Unable to download GitHub archive: {exc}") from exc
-
-    if len(raw) > max_zip_bytes:
-        raise GitCloneError("Unable to download GitHub archive: repository exceeds 20 MB serverless limit.")
 
     temp_dir = tempfile.mkdtemp(prefix="review_sentinel_zip_")
+    zip_path = Path(temp_dir) / "archive.zip"
     extract_root = Path(temp_dir) / "repo"
     extract_root.mkdir(parents=True, exist_ok=True)
     resolved_root = extract_root.resolve()
+
     try:
-        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        total_read = 0
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp, open(zip_path, "wb") as zout:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if total_read > max_zip_bytes:
+                        raise GitCloneError(
+                            f"Unable to download GitHub archive: repository exceeds {max_zip_bytes // 1_000_000} MB serverless limit."
+                        )
+                    zout.write(chunk)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (404, 403):
+                raise GitRepoNotFoundError("Unable to clone repository: repository not found or inaccessible.") from exc
+            raise GitCloneError(f"Unable to download GitHub archive: HTTP {exc.code}") from exc
+        except GitCloneError:
+            raise
+        except Exception as exc:
+            raise GitCloneError(f"Unable to download GitHub archive: {exc}") from exc
+
+        with zipfile.ZipFile(zip_path, "r") as zf:
             for info in zf.infolist():
-                if info.is_dir():
+                if info.is_dir() or not info.filename.endswith(".py"):
+                    continue
+                if info.file_size > 2_000_000:
                     continue
                 # Skip symlinks inside zip archives (Unix mode 0120000).
                 if (info.external_attr >> 16) & 0o170000 == 0o120000:
@@ -323,6 +337,7 @@ def acquire_github_archive(
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info, "r") as src, open(dest, "wb") as dst:
                     shutil.copyfileobj(src, dst)
+        zip_path.unlink(missing_ok=True)
         yield extract_root, extract_root
     finally:
         safe_rmtree(temp_dir)
