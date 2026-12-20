@@ -8,10 +8,51 @@ import json
 import re
 from typing import Any
 
-from .models import Decision, Finding, ReviewResult, Severity
+from .models import Decision, Finding, LLMStatus, ReviewResult, Severity
 
 SARIF_SCHEMA = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json"
 _REPORT_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def format_llm_risk_cell(llm_status: LLMStatus, llm_risk: Severity | None) -> str:
+    if llm_status == LLMStatus.COMPLETED and llm_risk is not None:
+        return llm_risk.value
+    if llm_status == LLMStatus.DISABLED:
+        return "DISABLED"
+    if llm_status == LLMStatus.TIMED_OUT:
+        return "TIMED OUT (DEGRADED)"
+    return "ERROR (DEGRADED)"
+
+
+def is_degraded_llm(result: ReviewResult) -> bool:
+    return result.llm_status in (LLMStatus.TIMED_OUT, LLMStatus.ERROR)
+
+
+def format_verdict_label(result: ReviewResult) -> str:
+    if result.decision == Decision.REJECTED and is_degraded_llm(result):
+        return f"REJECTED (DEGRADED: LLM {result.llm_status.value})"
+    return result.decision.value
+
+
+def format_degraded_banner(result: ReviewResult) -> str | None:
+    if not is_degraded_llm(result):
+        return None
+    err = result.llm_error or "LLM unavailable"
+    return (
+        f"DEGRADED SCAN: LLM second-opinion {result.llm_status.value} ({err}). "
+        f"Verdict reflects deterministic static analysis only."
+    )
+
+
+def format_audit_notes(result: ReviewResult, max_examples: int = 3) -> list[str]:
+    notes: list[str] = []
+    seen: set[str] = set()
+    for n in result.notes:
+        cleaned = sanitize_report_text(n, max_len=2000)
+        if cleaned not in seen:
+            seen.add(cleaned)
+            notes.append(cleaned)
+    return notes
 
 
 def sanitize_report_text(text: str, max_len: int = 2000) -> str:
@@ -100,7 +141,9 @@ def to_sarif(result: ReviewResult) -> dict[str, Any]:
                 "properties": {
                     "decision": result.decision.value,
                     "static_risk": result.static_risk.value,
-                    "llm_risk": result.llm_risk.value,
+                    "llm_risk": format_llm_risk_cell(result.llm_status, result.llm_risk),
+                    "llm_status": result.llm_status.value,
+                    "llm_error": result.llm_error,
                     "review_id": result.review_id,
                     "cached": result.cached,
                 },
@@ -111,14 +154,19 @@ def to_sarif(result: ReviewResult) -> dict[str, Any]:
 
 def to_markdown(result: ReviewResult) -> str:
     ordered = sort_findings_deterministically(result.findings)
+    banner = format_degraded_banner(result)
     lines = [
         "## Mini ReviewSentinel Report",
         "",
-        f"- **Decision:** `{result.decision.value}`",
-        f"- **Static Risk:** `{result.static_risk.value}` | **LLM Risk:** `{result.llm_risk.value}` | **Iterations:** `{result.iterations}`",
+    ]
+    if banner:
+        lines.extend([f"> **WARNING — {sanitize_report_text(banner)}**", ""])
+    lines.extend([
+        f"- **Decision:** `{format_verdict_label(result)}`",
+        f"- **Static Risk:** `{result.static_risk.value}` | **LLM Risk:** `{format_llm_risk_cell(result.llm_status, result.llm_risk)}` | **Iterations:** `{result.iterations}`",
         f"- **Findings:** `{len(ordered)}` | **Cached:** `{result.cached}`",
         "",
-    ]
+    ])
 
     if ordered:
         by_sev = {
@@ -161,9 +209,19 @@ def to_html(result: ReviewResult, target_label: str = "") -> str:
 
     verdict_cls = {
         Decision.APPROVED: "verdict-approved",
+        Decision.APPROVED_WITH_WARNINGS: "verdict-warnings",
         Decision.REVIEW_REQUIRED: "verdict-review",
+        Decision.DEGRADED_REVIEW_REQUIRED: "verdict-degraded",
         Decision.REJECTED: "verdict-rejected",
     }[result.decision]
+    verdict_label = format_verdict_label(result)
+    banner_text = format_degraded_banner(result)
+    banner_html = (
+        f'<div class="degraded-banner"><strong>WARNING:</strong> {esc(banner_text)}</div>'
+        if banner_text
+        else ""
+    )
+    llm_cell = format_llm_risk_cell(result.llm_status, result.llm_risk)
 
     cards_html: list[str] = []
     for f in ordered:
@@ -201,8 +259,11 @@ def to_html(result: ReviewResult, target_label: str = "") -> str:
   .hero {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #e2e8f0; padding-bottom: 16px; margin-bottom: 20px; }}
   .verdict {{ padding: 8px 16px; border-radius: 999px; font-weight: 700; font-size: 14px; color: #fff; }}
   .verdict-approved {{ background: #15803d; }}
+  .verdict-warnings {{ background: #2563eb; }}
   .verdict-review {{ background: #b45309; }}
+  .verdict-degraded {{ background: #c2410c; }}
   .verdict-rejected {{ background: #b91c1c; }}
+  .degraded-banner {{ background: #fff7ed; border: 1px solid #f97316; border-left: 5px solid #ea580c; color: #9a3412; padding: 10px 14px; border-radius: 6px; margin-bottom: 16px; font-size: 13px; }}
   .kpis {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 20px; }}
   .kpi {{ background: #f1f5f9; padding: 12px; border-radius: 8px; }}
   .kpi .k-label {{ font-size: 12px; color: #475569; text-transform: uppercase; }}
@@ -229,11 +290,12 @@ def to_html(result: ReviewResult, target_label: str = "") -> str:
       <h1 style="margin:0;font-size:22px;">Mini ReviewSentinel Report</h1>
       <div style="font-size:13px;color:#475569;">Target: <code>{esc(target_label or "local")}</code> | Review ID: <code>{esc(result.review_id[:16])}</code> | {esc(timestamp)}</div>
     </div>
-    <div class="verdict {verdict_cls}">{esc(result.decision.value)}</div>
+    <div class="verdict {verdict_cls}">{esc(verdict_label)}</div>
   </div>
+  {banner_html}
   <div class="kpis">
     <div class="kpi"><div class="k-label">Static Risk</div><div class="k-val">{esc(result.static_risk.value)}</div></div>
-    <div class="kpi"><div class="k-label">LLM Risk</div><div class="k-val">{esc(result.llm_risk.value if result.llm_available else "OFF / N/A")}</div></div>
+    <div class="kpi"><div class="k-label">LLM Risk</div><div class="k-val">{esc(llm_cell)}</div></div>
     <div class="kpi"><div class="k-label">Findings (H/M/L)</div><div class="k-val">{counts.get("HIGH",0)} / {counts.get("MEDIUM",0)} / {counts.get("LOW",0)}</div></div>
     <div class="kpi"><div class="k-label">Iterations / Status</div><div class="k-val">{result.iterations} / {"Cached" if result.cached else "Fresh"}</div></div>
   </div>
@@ -259,9 +321,12 @@ def format_result(result: ReviewResult, fmt: str, target_label: str = "") -> str
         return to_html(result, target_label=target_label)
 
     out = [
-        f"Decision: {result.decision.value}",
-        f"Static risk: {result.static_risk.value} | LLM risk: {result.llm_risk.value} | Iterations: {result.iterations}",
+        f"Decision: {format_verdict_label(result)}",
+        f"Static risk: {result.static_risk.value} | LLM risk: {format_llm_risk_cell(result.llm_status, result.llm_risk)} | Iterations: {result.iterations}",
     ]
+    banner = format_degraded_banner(result)
+    if banner:
+        out.insert(0, f"WARNING: {banner}")
     for f in result.findings:
         f_decision = f.decision or ("REJECTED" if result.decision == Decision.REJECTED and f.severity == Severity.HIGH else "REVIEW_REQUIRED")
         out.append(

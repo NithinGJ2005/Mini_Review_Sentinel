@@ -6,7 +6,7 @@ import threading
 import time
 from typing import Any
 
-from .models import Decision, Finding, ReviewResult, Severity
+from .models import Decision, Finding, LLMStatus, ReviewResult, Severity
 
 _DB_WRITE_LOCK = threading.Lock()
 
@@ -127,6 +127,11 @@ class ReviewStorage:
 
         try:
             data = json.loads(payload_str)
+            raw_status = data.get("llm_status")
+            if raw_status:
+                llm_status = LLMStatus(raw_status)
+            else:
+                llm_status = LLMStatus.COMPLETED if data["llm_available"] else LLMStatus.ERROR
             res = ReviewResult(
                 decision=Decision(data["decision"]),
                 findings=[
@@ -138,8 +143,12 @@ class ReviewStorage:
                         evidence=f["evidence"],
                         recommendation=f["recommendation"],
                         source=f["source"],
-                        confidence=f.get("confidence", 1.0),
+                        confidence=f.get("confidence", 0.95),
                         decision=f.get("decision"),
+                        tier=f.get("tier", 1),
+                        is_test_path=f.get("is_test_path", False),
+                        entropy=f.get("entropy", 0.0),
+                        rule_id=f.get("rule_id", ""),
                     )
                     for f in data["findings"]
                 ],
@@ -150,6 +159,8 @@ class ReviewStorage:
                 review_id=data["review_id"],
                 cached=bool(data.get("cached", False)),
                 notes=data["notes"],
+                llm_status=llm_status,
+                llm_error=data.get("llm_error"),
             )
             return res, meta
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):

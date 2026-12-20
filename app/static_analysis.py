@@ -1,43 +1,113 @@
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
+import math
 import re
 from pathlib import Path
 
 from .models import Finding, Severity
 
-SECRET_PATTERNS = [
-    ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
-    ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
-    ("GitHub token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b")),
-    ("Slack token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
+TIER1_PATTERNS: list[tuple[str, str, re.Pattern[str], float]] = [
+    ("SEC-T1-AWS-KEY", "AWS Access Key ID", re.compile(r"\b((?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16})\b"), 0.95),
     (
-        "Database URI with credentials",
-        re.compile(r"(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:\s/'\"]+:[^@\s/'\"]{6,}@[^\s'\"]+"),
+        "SEC-T1-GH-PAT",
+        "GitHub Personal/App Token",
+        re.compile(r"\b((?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}))\b"),
+        0.98,
     ),
-    ("Generic API key", re.compile(r"(?i)\b(api[_-]?key)\s*[:=]\s*['\"][A-Za-z0-9_\-]{20,}['\"]")),
-    ("Generic secret assignment", re.compile(r"(?i)\b(password|passwd|secret|token)\s*=\s*['\"][^'\"]{12,}['\"]")),
+    ("SEC-T1-STRIPE-LIVE", "Stripe Live Secret Key", re.compile(r"\b((?:sk|rk)_live_[0-9a-zA-Z]{24,})\b"), 0.98),
+    ("SEC-T1-OPENAI", "OpenAI API Key", re.compile(r"\b(sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,})\b"), 0.92),
+    ("SEC-T1-ANTHROPIC", "Anthropic API Key", re.compile(r"\b(sk-ant-api03-[A-Za-z0-9_-]{40,})\b"), 0.96),
+    (
+        "SEC-T1-SLACK",
+        "Slack Token",
+        re.compile(r"\b(xox[baprs]-[0-9]{10,13}-[0-9]{10,13}-[A-Za-z0-9]{20,})\b"),
+        0.96,
+    ),
+    (
+        "SEC-T1-PEM",
+        "Private Key PEM Block",
+        re.compile(r"(-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----)"),
+        0.98,
+    ),
+    ("SEC-T1-GOOGLE", "Google API Key", re.compile(r"\b(AIza[0-9A-Za-z_-]{35})\b"), 0.95),
+    (
+        "SEC-T1-DB-URI",
+        "Database URI with credentials",
+        re.compile(r"(?i)\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqp)://[^:\s/'\"]+:[^@\s/'\"]{6,}@[^\s'\"]+)"),
+        0.93,
+    ),
 ]
 
-_PLACEHOLDER_SUBSTRINGS = (
-    "your_api_key_here",
+KNOWN_EXAMPLE_LITERALS = {
+    "AKIAIOSFODNN7EXAMPLE",
+    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+}
+
+PLACEHOLDER_TOKENS = (
+    "example",
+    "sample",
+    "dummy",
+    "fake",
+    "mock",
+    "stub",
+    "placeholder",
     "changeme",
-    "example_secret",
-    "test_secret",
-    "mock_",
-    "dummy_",
-    "sample_",
-    "<api_key>",
+    "change_me",
+    "change-me",
+    "replace_me",
+    "replace-me",
+    "your_",
+    "your-",
     "<secret>",
+    "<api_key>",
     "<password>",
     "<token>",
-    "test_key_",
-    "replace_me",
-    "placeholder",
-    "${",
-    "{{",
+    "todo",
+    "fixme",
+    "test",
+    "testing",
+    "staging-test",
+    "dev-only",
+    "local-dev",
+    "not-a-secret",
+    "redacted",
+    "hunter2",
+    "password123",
+    "secret123",
+    "admin123",
+    "qwerty",
+    "foobar",
+    "xxxx",
+    "0000",
+    "1111",
+    "1234",
 )
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+TEMPLATE_RE = re.compile(r"^(\$\{[^}]+\}|\{\{[^}]+\}\}|<[^>]+>|%[A-Z0-9_]+%|\$[A-Z0-9_]+)$")
+SQL_OR_PROSE_RE = re.compile(
+    r"(?:\b(?:SELECT|UNION|DROP|INSERT|DELETE|UPDATE|WHERE|FROM|MATCH|NEAR)\b|--|/\*|\*/|;\s*$|'\s*OR\s*')",
+    re.IGNORECASE,
+)
+SENSITIVE_VAR_RE = re.compile(
+    r"(?:^|_)(?:password|passwd|pwd|secret|api_?key|access_?key|auth_?token|access_?token|"
+    r"refresh_?token|bearer_?token|private_?key|client_?secret|signing_?key|jwt_?secret|"
+    r"db_?pass|database_?password)(?:$|_)",
+    re.IGNORECASE,
+)
+INLINE_SUPPRESS_SAME = re.compile(
+    r"(?:#|//)\s*(?:pragma:\s*allowlist\s+secret|gitleaks:allow|nosec(?:\s+[A-Z0-9,\s]+)?|"
+    r"sentinel:\s*ignore(?:\[([^\]]+)\])?\s*(.*))$",
+    re.IGNORECASE,
+)
+INLINE_SUPPRESS_NEXT = re.compile(
+    r"(?:#|//)\s*pragma:\s*allowlist\s+nextline\s+secret",
+    re.IGNORECASE,
+)
+
 _REPEATED_CHAR_RE = re.compile(r"^(.)\1{5,}$")
 _INLINE_IGNORE_RE = re.compile(r"#\s*sentinel:\s*ignore(?:\[([^\]]+)\])?\s+(.+)$", re.IGNORECASE)
 _RULE_TAG_MATCHERS = {
@@ -47,7 +117,7 @@ _RULE_TAG_MATCHERS = {
     "cmd": ("command injection",),
     "deser": ("unsafe deserialization", "unsafe yaml deserialization"),
     "mktemp": ("insecure temporary file",),
-    "secret": ("hard-coded secret",),
+    "secret": ("hard-coded", "possible synthetic secret", "possible hard-coded secret", "high-specificity"),
     "tls": ("disabled tls verification",),
     "tarslip": ("tar slip",),
     "ssti": ("template injection", "disabled template autoescape"),
@@ -61,19 +131,144 @@ HTTP_CLIENT_MODULES = {"requests", "httpx"}
 _TROJAN_OR_TAG_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]")
 
 
-def _is_placeholder_secret(value_text: str) -> bool:
-    lowered = value_text.lower()
-    if any(p in lowered for p in _PLACEHOLDER_SUBSTRINGS):
+def shannon_entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    freq: dict[str, int] = {}
+    for ch in s:
+        freq[ch] = freq.get(ch, 0) + 1
+    n = len(s)
+    return -sum((c / n) * math.log2(c / n) for c in freq.values())
+
+
+def is_test_or_fixture_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").lower().lstrip("./")
+    parts = norm.split("/")
+    test_dirs = {"test", "tests", "__tests__", "spec", "specs", "fixtures", "fixture", "mocks", "mock", "testing"}
+    if any(p in test_dirs for p in parts[:-1]):
         return True
-    # Extract quoted literal if present to check for masked/repeated values like "************"
-    quote_match = re.search(r"['\"]([^'\"]+)['\"]", value_text)
-    if quote_match:
-        inner = quote_match.group(1).strip()
-        if _REPEATED_CHAR_RE.match(inner):
-            return True
-        if inner.lower().startswith(("your_", "your-")) and inner.lower().endswith(("_here", "-here")):
-            return True
-    return False
+    fname = parts[-1]
+    return (
+        fname.startswith("test_")
+        or fname.endswith(("_test.py", ".test.ts", ".test.tsx", ".spec.ts", ".spec.js"))
+        or fname == "conftest.py"
+    )
+
+
+def is_docs_or_template_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").lower()
+    return (
+        norm.startswith("docs/")
+        or norm.endswith((".md", ".example", ".sample", ".template", ".tmpl"))
+        or ".env.example" in norm
+    )
+
+
+def load_detect_secrets_baseline(repo_root: Path) -> set[tuple[str, str]]:
+    """Honor non-confirmed baseline hashes in .secrets.baseline (Tier-2 only)."""
+    baseline_path = repo_root / ".secrets.baseline"
+    entries: set[tuple[str, str]] = set()
+    if not baseline_path.exists():
+        return entries
+    try:
+        data = json.loads(baseline_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return entries
+    for fname, items in data.get("results", {}).items():
+        norm = fname.replace("\\", "/").lstrip("./")
+        for item in items:
+            if item.get("is_secret") is not True and item.get("hashed_secret"):
+                entries.add((norm, item["hashed_secret"]))
+    return entries
+
+
+def _is_non_secret_literal(val: str) -> tuple[bool, str]:
+    s = val.strip()
+    if len(s) < 8:
+        return True, "too_short"
+    if TEMPLATE_RE.match(s) or "${" in s or "{{" in s:
+        return True, "template_placeholder"
+    if UUID_RE.match(s):
+        return True, "uuid"
+    if len(set(s)) <= 3 or _REPEATED_CHAR_RE.match(s):
+        return True, "low_charset_diversity"
+    if SQL_OR_PROSE_RE.search(s) or s.count(" ") >= 2:
+        return True, "sql_or_prose_payload"
+    low = s.lower()
+    for tok in PLACEHOLDER_TOKENS:
+        if tok in low:
+            return True, f"placeholder:{tok}"
+    if low in "abcdefghijklmnopqrstuvwxyz0123456789" or low in "0123456789abcdefghijklmnopqrstuvwxyz":
+        return True, "sequential_string"
+    return False, ""
+
+
+def _extract_python_secret_assignments(tree: ast.AST) -> list[tuple[int, str, str]]:
+    """Extract (line, var_name, literal) strictly from Python AST nodes (skips comments & env lookups)."""
+    results: list[tuple[int, str, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and SENSITIVE_VAR_RE.search(target.id):
+                    results.append((node.lineno, target.id, node.value.value))
+                elif isinstance(target, ast.Attribute) and SENSITIVE_VAR_RE.search(target.attr):
+                    results.append((node.lineno, target.attr, node.value.value))
+                elif (
+                    isinstance(target, ast.Subscript)
+                    and isinstance(target.slice, ast.Constant)
+                    and isinstance(target.slice.value, str)
+                    and SENSITIVE_VAR_RE.search(target.slice.value)
+                ):
+                    results.append((node.lineno, target.slice.value, node.value.value))
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            if isinstance(node.target, ast.Name) and SENSITIVE_VAR_RE.search(node.target.id):
+                results.append((node.lineno, node.target.id, node.value.value))
+        elif (
+            isinstance(node, ast.keyword)
+            and node.arg
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            if SENSITIVE_VAR_RE.search(node.arg):
+                results.append((node.lineno, node.arg, node.value.value))
+        elif isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values):
+                if (
+                    isinstance(k, ast.Constant)
+                    and isinstance(k.value, str)
+                    and isinstance(v, ast.Constant)
+                    and isinstance(v.value, str)
+                    and SENSITIVE_VAR_RE.search(k.value)
+                ):
+                    results.append((v.lineno, k.value, v.value))
+    return results
+
+
+def _is_line_secret_suppressed(lines: list[str], line_no: int, finding_name: str = "hard-coded secret") -> str | None:
+    idx = line_no - 1
+    if 0 <= idx < len(lines):
+        m = INLINE_SUPPRESS_SAME.search(lines[idx])
+        if m:
+            matched_text = m.group(0).strip()
+            if "sentinel:" in matched_text.lower():
+                tags_raw, reason = m.group(1), (m.group(2) or "").strip()
+                if len(reason) >= 5 and _rule_matches_tag(finding_name, tags_raw):
+                    return f"inline:{matched_text}"
+            else:
+                return f"inline:{matched_text}"
+    if idx - 1 >= 0:
+        m = INLINE_SUPPRESS_NEXT.search(lines[idx - 1])
+        if m:
+            return f"prevline:{m.group(0).strip()}"
+        if lines[idx - 1].lstrip().startswith("#"):
+            m_ign = _INLINE_IGNORE_RE.search(lines[idx - 1])
+            if m_ign and len(m_ign.group(2).strip()) >= 5 and _rule_matches_tag(finding_name, m_ign.group(1)):
+                return f"prevline:{m_ign.group(0).strip()}"
+    return None
 
 
 def _attr_chain(node: ast.AST) -> str | None:
@@ -589,14 +784,28 @@ class _StaticAnalyzer(ast.NodeVisitor):
                 )
 
 
-def scan_python(file: str, source: str) -> list[Finding]:
+def scan_python(
+    file: str,
+    source: str,
+    *,
+    rel_path: str | None = None,
+    baseline_entries: set[tuple[str, str]] | None = None,
+    notes_out: list[str] | None = None,
+) -> list[Finding]:
     if "\x00" in source:
         return []
     try:
         tree = ast.parse(source, filename=file)
     except (SyntaxError, ValueError):
         return []  # analysis failure is non-fatal; caller records it
-    return _scan_python_ast(file, source, tree)
+    return _scan_python_ast(
+        file,
+        source,
+        tree,
+        rel_path=rel_path,
+        baseline_entries=baseline_entries,
+        notes_out=notes_out,
+    )
 
 
 def _rule_matches_tag(finding_name: str, tags_raw: str | None) -> bool:
@@ -627,13 +836,26 @@ def _has_justified_ignore(lines: list[str], line_no: int, finding_name: str) -> 
     return False
 
 
-def _scan_python_ast(file: str, source: str, tree: ast.AST) -> list[Finding]:
+def _scan_python_ast(
+    file: str,
+    source: str,
+    tree: ast.AST,
+    *,
+    rel_path: str | None = None,
+    baseline_entries: set[tuple[str, str]] | None = None,
+    notes_out: list[str] | None = None,
+) -> list[Finding]:
     analyzer = _StaticAnalyzer(file)
     analyzer.visit(tree)
     findings = analyzer.findings
     lines = source.splitlines()
+    notes: list[str] = notes_out if notes_out is not None else []
+    norm_path = (rel_path or file).replace("\\", "/").lstrip("./")
+    test_path = is_test_or_fixture_path(norm_path)
+    doc_path = is_docs_or_template_path(norm_path)
+    baseline = baseline_entries or set()
 
-    # Hard-coded secrets & Trojan Source / Unicode Tag characters:
+    # Trojan Source / invisible Unicode Tag characters:
     for line_no, line in enumerate(lines, start=1):
         if _TROJAN_OR_TAG_RE.search(line):
             findings.append(
@@ -645,41 +867,141 @@ def _scan_python_ast(file: str, source: str, tree: ast.AST) -> list[Finding]:
                     evidence="Line contains invisible Unicode bidi override or Tag smuggling characters.",
                     recommendation="Remove all bidirectional override and Unicode Tag characters from source code.",
                     source="deterministic:regex",
+                    confidence=0.95,
+                    tier=1,
+                    is_test_path=test_path,
+                    rule_id="SEC-TROJAN-UNICODE",
                 )
             )
-        stripped = line.strip()
-        if stripped.startswith("#"):
-            continue
-        for label, pattern in SECRET_PATTERNS:
-            match = pattern.search(line)
-            if not match:
-                continue
-            value_text = line[match.start() : match.end()]
-            if _is_placeholder_secret(value_text):
-                continue
-            findings.append(
-                Finding(
-                    file=file,
-                    line=line_no,
-                    finding="Hard-coded secret",
-                    severity=Severity.HIGH,
-                    evidence=f"{label} appears as a concrete credential-like string in source code.",
-                    recommendation="Move the secret to a secure environment/secret manager and rotate it if it was exposed.",
-                    source="deterministic:regex",
+
+    # Pass 1: Tier-1 provider/PEM secrets (scanned everywhere, including tests/)
+    tier1_lines: set[int] = set()
+    for line_no, line in enumerate(lines, start=1):
+        for rule_id, title, pattern, base_conf in TIER1_PATTERNS:
+            for match in pattern.finditer(line):
+                val = match.group(1)
+                if val in KNOWN_EXAMPLE_LITERALS:
+                    notes.append(f"Ignored known example literal for {rule_id} at {norm_path}:{line_no}")
+                    continue
+                supp = _is_line_secret_suppressed(lines, line_no, "hard-coded secret")
+                if supp:
+                    notes.append(f"Suppressed {rule_id} at {norm_path}:{line_no} ({supp})")
+                    continue
+                ent = shannon_entropy(val)
+                if rule_id != "SEC-T1-PEM" and ent < 3.0:
+                    continue
+                tier1_lines.add(line_no)
+                conf = round(max(0.85, base_conf - (0.05 if test_path else 0.0)), 2)
+                sev = Severity.MEDIUM if doc_path else Severity.HIGH
+                findings.append(
+                    Finding(
+                        file=file,
+                        line=line_no,
+                        finding="Hard-coded secret",
+                        severity=sev,
+                        evidence=f"High-specificity {title} pattern matched (entropy={ent:.2f}).",
+                        recommendation="Revoke/rotate immediately if active and migrate to a secret manager.",
+                        source="deterministic:provider-regex",
+                        confidence=conf,
+                        tier=1,
+                        is_test_path=test_path,
+                        entropy=ent,
+                        rule_id=rule_id,
+                    )
                 )
-            )
-            break
+
+    # Pass 2: Tier-2 generic secret assignments (Python AST + entropy + path weighting)
+    if not doc_path:
+        for line_no, var_name, literal in _extract_python_secret_assignments(tree):
+            if line_no in tier1_lines:
+                continue
+            supp = _is_line_secret_suppressed(lines, line_no, "hard-coded secret")
+            if supp:
+                notes.append(f"Suppressed SEC-T2-GENERIC at {norm_path}:{line_no} ({supp})")
+                continue
+            sha1 = hashlib.sha1(literal.encode("utf-8")).hexdigest()
+            if (norm_path, sha1) in baseline:
+                notes.append(f"Baseline-allowlisted SEC-T2-GENERIC at {norm_path}:{line_no} (.secrets.baseline)")
+                continue
+            skip, _reason = _is_non_secret_literal(literal)
+            if skip:
+                continue
+            ent = shannon_entropy(literal)
+            if ent < 3.5:
+                if not test_path and len(literal) >= 10 and ent >= 2.8:
+                    findings.append(
+                        Finding(
+                            file=file,
+                            line=line_no,
+                            finding="Possible hard-coded secret (low entropy)",
+                            severity=Severity.LOW,
+                            evidence=f"Literal assigned to '{var_name}' has low entropy ({ent:.2f}).",
+                            recommendation="Verify whether this is a real credential; load from environment if sensitive.",
+                            source="deterministic:ast+entropy",
+                            confidence=0.35,
+                            tier=2,
+                            is_test_path=False,
+                            entropy=ent,
+                            rule_id="SEC-T2-GENERIC-LOWENT",
+                        )
+                    )
+                continue
+
+            if test_path:
+                # Asymmetric path weighting: NEVER HIGH, NEVER 1.00, NEVER blocking REJECTED
+                findings.append(
+                    Finding(
+                        file=file,
+                        line=line_no,
+                        finding="Possible synthetic secret in test fixture",
+                        severity=Severity.LOW,
+                        evidence=f"High-entropy literal ({ent:.2f}) assigned to '{var_name}' inside test path.",
+                        recommendation="Use runtime generation (secrets.token_urlsafe) or '# pragma: allowlist secret'.",
+                        source="deterministic:ast+entropy",
+                        confidence=0.40,
+                        tier=2,
+                        is_test_path=True,
+                        entropy=ent,
+                        rule_id="SEC-T2-GENERIC-TEST",
+                    )
+                )
+            else:
+                sev, conf = (Severity.HIGH, 0.80) if (ent >= 4.2 and len(literal) >= 20) else (Severity.MEDIUM, 0.65)
+                findings.append(
+                    Finding(
+                        file=file,
+                        line=line_no,
+                        finding="Hard-coded high-entropy secret",
+                        severity=sev,
+                        evidence=f"High-entropy literal ({ent:.2f}, len={len(literal)}) assigned to '{var_name}' in production code.",
+                        recommendation="Move the secret to environment variables or a secret manager and rotate if exposed.",
+                        source="deterministic:ast+entropy",
+                        confidence=conf,
+                        tier=2,
+                        is_test_path=False,
+                        entropy=ent,
+                        rule_id="SEC-T2-GENERIC",
+                    )
+                )
 
     # De-duplicate same file/line/finding and apply justified inline suppressions.
     unique: dict[tuple[str, int, str], Finding] = {}
     for f in findings:
         if _has_justified_ignore(lines, f.line, f.finding):
+            notes.append(f"Suppressed '{f.finding}' at {norm_path}:{f.line} (sentinel:ignore)")
             continue
         unique[(f.file, f.line, f.finding)] = f
     return list(unique.values())
 
 
-def scan_file(file: str, source: str | None = None) -> tuple[list[Finding], str | None]:
+def scan_file(
+    file: str,
+    source: str | None = None,
+    *,
+    rel_path: str | None = None,
+    baseline_entries: set[tuple[str, str]] | None = None,
+    notes_out: list[str] | None = None,
+) -> tuple[list[Finding], str | None]:
     path = Path(file)
     if source is None:
         try:
@@ -693,5 +1015,15 @@ def scan_file(file: str, source: str | None = None) -> tuple[list[Finding], str 
             tree = ast.parse(source, filename=file)
         except (SyntaxError, ValueError) as exc:
             return [], f"Python parse failure in {file}: {exc}"
-        return _scan_python_ast(file, source, tree), None
+        return (
+            _scan_python_ast(
+                file,
+                source,
+                tree,
+                rel_path=rel_path,
+                baseline_entries=baseline_entries,
+                notes_out=notes_out,
+            ),
+            None,
+        )
     return [], None

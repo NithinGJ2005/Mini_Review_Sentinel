@@ -6,7 +6,14 @@ from io import BytesIO
 from xml.sax.saxutils import escape as xml_escape
 
 from .models import Decision, ReviewResult, Severity
-from .reporting import sanitize_report_text, sort_findings_deterministically
+from .reporting import (
+    format_audit_notes,
+    format_degraded_banner,
+    format_llm_risk_cell,
+    format_verdict_label,
+    sanitize_report_text,
+    sort_findings_deterministically,
+)
 
 
 def _xml_safe(text: str, max_len: int = 2000) -> str:
@@ -51,36 +58,67 @@ def to_pdf_bytes(result: ReviewResult, target_label: str = "") -> bytes:
 
     verdict_color = {
         Decision.APPROVED: colors.HexColor("#15803d"),
+        Decision.APPROVED_WITH_WARNINGS: colors.HexColor("#2563eb"),
         Decision.REVIEW_REQUIRED: colors.HexColor("#b45309"),
+        Decision.DEGRADED_REVIEW_REQUIRED: colors.HexColor("#c2410c"),
         Decision.REJECTED: colors.HexColor("#b91c1c"),
     }[result.decision]
+    verdict_label = format_verdict_label(result)
+    llm_cell = format_llm_risk_cell(result.llm_status, result.llm_risk)
+    banner_text = format_degraded_banner(result)
+    banner_style = ParagraphStyle(
+        "RS_Banner",
+        parent=styles["Normal"],
+        fontSize=9,
+        leading=12,
+        textColor=colors.HexColor("#9a3412"),
+        wordWrap="CJK",
+    )
 
     ordered = sort_findings_deterministically(result.findings)
     counts = Counter(f.severity.value for f in ordered)
     file_counts = Counter(f.file for f in ordered)
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
+    # Use Courier monospace for target URL/name so uppercase 'I' vs lowercase 'l' (e.g. AeroGrid_AI) is unambiguous.
     story: list[object] = [
         Paragraph("Mini ReviewSentinel — Security Audit Report", title_style),
         Paragraph(
-            f"Target: <b>{_xml_safe(target_label or 'local', 120)}</b> &nbsp;|&nbsp; "
+            f'Target: <font name="Courier"><b>{_xml_safe(target_label or "local", 240)}</b></font> &nbsp;|&nbsp; '
             f"Review ID: <b>{_xml_safe(result.review_id[:16])}</b> &nbsp;|&nbsp; {_xml_safe(timestamp)}",
             sub_style,
         ),
     ]
 
+    if banner_text:
+        banner_tbl = Table(
+            [[Paragraph(f"<b>WARNING:</b> {_xml_safe(banner_text, 600)}", banner_style)]],
+            colWidths=[7.0 * inch],
+        )
+        banner_tbl.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#fff7ed")),
+                    ("BOX", (0, 0), (-1, -1), 1.0, colors.HexColor("#f97316")),
+                    ("LINEBEFORE", (0, 0), (0, -1), 4.0, colors.HexColor("#ea580c")),
+                    ("PADDING", (0, 0), (-1, -1), 7),
+                ]
+            )
+        )
+        story.extend([banner_tbl, Spacer(1, 8)])
+
     kpi_table = Table(
         [
             ["Decision", "Static Risk", "LLM Risk", "Findings (H/M/L)", "Iterations / Cached"],
             [
-                result.decision.value,
+                verdict_label,
                 result.static_risk.value,
-                result.llm_risk.value if result.llm_available else "OFF / N/A",
+                llm_cell,
                 f"{counts.get('HIGH', 0)} / {counts.get('MEDIUM', 0)} / {counts.get('LOW', 0)}",
                 f"{result.iterations} / {'Cached' if result.cached else 'Fresh'}",
             ],
         ],
-        colWidths=[1.35 * inch, 1.15 * inch, 1.15 * inch, 1.65 * inch, 1.7 * inch],
+        colWidths=[1.85 * inch, 0.95 * inch, 1.35 * inch, 1.35 * inch, 1.5 * inch],
         splitInRow=1,
     )
     kpi_table.setStyle(
@@ -152,10 +190,11 @@ def to_pdf_bytes(result: ReviewResult, target_label: str = "") -> bytes:
             ]
             story.append(KeepTogether(card))
 
-    if result.notes:
+    audit_notes = format_audit_notes(result)
+    if audit_notes:
         story.append(Paragraph("Audit Notes &amp; Suppressions", h2_style))
-        for note in result.notes:
-            story.append(Paragraph(f"&bull; {_xml_safe(note, 1000)}", body_style))
+        for note in audit_notes:
+            story.append(Paragraph(f"&bull; {_xml_safe(note, 2000)}", body_style))
 
     doc.build(story)
     return buf.getvalue()

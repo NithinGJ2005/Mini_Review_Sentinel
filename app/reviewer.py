@@ -8,11 +8,11 @@ import sqlite3
 from pathlib import Path
 
 from .decision import resolve
-from .llm import LLMClient, SYSTEM_PROMPT
-from .models import Decision, Finding, ReviewResult, Severity
-from .static_analysis import scan_file
+from .llm import DisabledLLM, LLMClient, SYSTEM_PROMPT
+from .models import Decision, Finding, LLMStatus, ReviewResult, Severity
+from .static_analysis import load_detect_secrets_baseline, scan_file
 
-ANALYZER_VERSION = "6"
+ANALYZER_VERSION = "7"
 PROMPT_HASH = hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:16]
 MAX_ITERATIONS = 2
 DEFAULT_MAX_FILE_BYTES = 1_048_576  # 1 MiB per file
@@ -194,6 +194,11 @@ class ReviewEngine:
                 return None
             try:
                 data = json.loads(row[0])
+                raw_status = data.get("llm_status")
+                if raw_status:
+                    llm_status = LLMStatus(raw_status)
+                else:
+                    llm_status = LLMStatus.COMPLETED if data["llm_available"] else LLMStatus.ERROR
                 return ReviewResult(
                     decision=Decision(data["decision"]),
                     findings=[
@@ -205,8 +210,12 @@ class ReviewEngine:
                             evidence=f["evidence"],
                             recommendation=f["recommendation"],
                             source=f["source"],
-                            confidence=f.get("confidence", 1.0),
+                            confidence=f.get("confidence", 0.95),
                             decision=f.get("decision"),
+                            tier=f.get("tier", 1),
+                            is_test_path=f.get("is_test_path", False),
+                            entropy=f.get("entropy", 0.0),
+                            rule_id=f.get("rule_id", ""),
                         )
                         for f in data["findings"]
                     ],
@@ -217,6 +226,8 @@ class ReviewEngine:
                     review_id=data["review_id"],
                     cached=True,
                     notes=data["notes"],
+                    llm_status=llm_status,
+                    llm_error=data.get("llm_error"),
                 )
             except (json.JSONDecodeError, KeyError, TypeError, ValueError):
                 conn.execute("DELETE FROM reviews WHERE review_id = ?", (review_id,))
@@ -248,7 +259,11 @@ class ReviewEngine:
                         evidence=f["evidence"],
                         recommendation=f["recommendation"],
                         source=f["source"],
-                        confidence=f.get("confidence", 1.0),
+                        confidence=f.get("confidence", 0.95),
+                        tier=f.get("tier", 1),
+                        is_test_path=f.get("is_test_path", False),
+                        entropy=f.get("entropy", 0.0),
+                        rule_id=f.get("rule_id", ""),
                     )
                     for f in data.get("findings", [])
                 ]
@@ -338,15 +353,19 @@ class ReviewEngine:
             return cached
 
         if not files:
+            empty_disabled = self.llm is None or isinstance(self.llm, DisabledLLM)
+            empty_status = LLMStatus.DISABLED if empty_disabled else LLMStatus.COMPLETED
             result = ReviewResult(
                 decision=Decision.APPROVED,
                 findings=[],
                 static_risk=Severity.LOW,
                 llm_risk=Severity.LOW,
-                llm_available=True,
+                llm_available=not empty_disabled,
                 iterations=0,
                 review_id=rid,
                 notes=["No Python files to review."],
+                llm_status=empty_status,
+                llm_error=None,
             )
             self._save(result)
             return result
@@ -359,6 +378,7 @@ class ReviewEngine:
         basename_map: dict[str, str] = {}
         ambiguous_basenames: set[str] = set()
         total_bytes = 0
+        baseline_entries = load_detect_secrets_baseline(base_path) if base_path else set()
 
         analysis_incomplete = trunc_note is not None
         for file, rel_file, raw_bytes, skip_reason in file_entries:
@@ -389,7 +409,7 @@ class ReviewEngine:
                 basename_map[bname] = rel_file
 
             file_hash = hashlib.sha256(raw_bytes).hexdigest()
-            cached_static = self._get_cached_static(file_hash)
+            cached_static = None if baseline_entries else self._get_cached_static(file_hash)
             if cached_static is not None:
                 raw_findings, error = cached_static
                 findings = [
@@ -402,12 +422,25 @@ class ReviewEngine:
                         recommendation=f.recommendation,
                         source=f.source,
                         confidence=f.confidence,
+                        tier=f.tier,
+                        is_test_path=f.is_test_path,
+                        entropy=f.entropy,
+                        rule_id=f.rule_id,
                     )
                     for f in raw_findings
                 ]
             else:
-                findings, error = scan_file(file, source=source)
-                self._save_cached_static(file_hash, findings, error)
+                file_notes: list[str] = []
+                findings, error = scan_file(
+                    file,
+                    source=source,
+                    rel_path=rel_file,
+                    baseline_entries=baseline_entries,
+                    notes_out=file_notes,
+                )
+                analysis_notes.extend(file_notes)
+                if not baseline_entries:
+                    self._save_cached_static(file_hash, findings, error)
                 if base_path:
                     p = Path(file)
                     findings = [
@@ -421,6 +454,10 @@ class ReviewEngine:
                             source=f.source,
                             confidence=f.confidence,
                             decision=f.decision,
+                            tier=f.tier,
+                            is_test_path=f.is_test_path,
+                            entropy=f.entropy,
+                            rule_id=f.rule_id,
                         )
                         for f in findings
                     ]
@@ -468,42 +505,72 @@ class ReviewEngine:
         bundle = "\n\n".join(source_parts)
         source_parts.clear()
         llm_findings: list[Finding] = []
-        llm_available = True
+        llm_available = False
+        llm_status = LLMStatus.DISABLED
+        llm_error: str | None = None
         iterations = 0
         context = ""
         notes = list(analysis_notes)
         seen_context_requests: set[str] = set()
 
-        while iterations < MAX_ITERATIONS:
-            iterations += 1
-            try:
-                review = self.llm.review(bundle, additional_context=context)
-                llm_findings = _validate_llm_findings(review.findings)
-                if review.needs_context and iterations < MAX_ITERATIONS:
-                    question_key = "|".join(review.context_questions)
-                    if question_key in seen_context_requests:
-                        notes.append("Repeated context request blocked by termination guard.")
-                        break
-                    seen_context_requests.add(question_key)
-                    context = self._provide_context(review.context_questions, files, base_dir=base_path, file_texts=file_texts)
-                    continue
-                break
-            except Exception as exc:
-                llm_available = False
-                notes.append(f"LLM review unavailable: {type(exc).__name__}: {exc}")
-                break
+        if self.llm is None or isinstance(self.llm, DisabledLLM):
+            llm_status = LLMStatus.DISABLED
+            llm_available = False
+        else:
+            llm_status = LLMStatus.COMPLETED
+            llm_available = True
+            while iterations < MAX_ITERATIONS:
+                iterations += 1
+                try:
+                    review = self.llm.review(bundle, additional_context=context)
+                    llm_findings = _validate_llm_findings(review.findings)
+                    if review.needs_context and iterations < MAX_ITERATIONS:
+                        question_key = "|".join(review.context_questions)
+                        if question_key in seen_context_requests:
+                            notes.append("Repeated context request blocked by termination guard.")
+                            break
+                        seen_context_requests.add(question_key)
+                        context = self._provide_context(review.context_questions, files, base_dir=base_path, file_texts=file_texts)
+                        continue
+                    break
+                except TimeoutError as exc:
+                    llm_available = False
+                    llm_status = LLMStatus.TIMED_OUT
+                    llm_error = f"TimeoutError: {exc or 'LLM unavailable'}"
+                    notes.append(f"DEGRADED SCAN: LLM second-opinion TIMED_OUT ({llm_error}). Decision reflects static rules only.")
+                    break
+                except Exception as exc:
+                    llm_available = False
+                    llm_status = LLMStatus.ERROR
+                    llm_error = f"{type(exc).__name__}: {exc}"
+                    notes.append(f"DEGRADED SCAN: LLM second-opinion ERROR ({llm_error}). Decision reflects static rules only.")
+                    break
 
         bundle = ""
         file_texts.clear()
 
         decision, static_risk, llm_risk, decision_notes = resolve(
-            static_findings, llm_findings, llm_available, analysis_incomplete=analysis_incomplete
+            static_findings,
+            llm_findings,
+            llm_available,
+            analysis_incomplete=analysis_incomplete,
+            llm_status=llm_status,
         )
         notes.extend(decision_notes)
         all_findings = self._merge_findings(static_findings, llm_findings)
         bound_findings = self._bind_finding_decisions(all_findings, decision)
-        result = ReviewResult(decision=decision, findings=bound_findings, static_risk=static_risk, llm_risk=llm_risk,
-                              llm_available=llm_available, iterations=iterations, review_id=rid, notes=notes)
+        result = ReviewResult(
+            decision=decision,
+            findings=bound_findings,
+            static_risk=static_risk,
+            llm_risk=llm_risk,
+            llm_available=llm_available,
+            iterations=iterations,
+            review_id=rid,
+            notes=notes,
+            llm_status=llm_status,
+            llm_error=llm_error,
+        )
         self._save(result)
         return result
 
@@ -511,10 +578,17 @@ class ReviewEngine:
     def _bind_finding_decisions(findings: list[Finding], overall_decision: Decision) -> list[Finding]:
         bound: list[Finding] = []
         for f in findings:
+            is_blocking_high = (
+                f.severity == Severity.HIGH
+                and f.source.startswith("deterministic")
+                and ((f.tier == 1 and f.confidence >= 0.85) or (f.tier == 2 and not f.is_test_path and f.confidence >= 0.75))
+            )
             if overall_decision == Decision.REJECTED:
-                f_decision = "REJECTED" if f.severity == Severity.HIGH and f.source.startswith("deterministic") else "REVIEW_REQUIRED"
-            elif overall_decision == Decision.REVIEW_REQUIRED:
-                f_decision = "REVIEW_REQUIRED"
+                f_decision = "REJECTED" if is_blocking_high else ("APPROVED_WITH_WARNINGS" if f.severity == Severity.LOW else "REVIEW_REQUIRED")
+            elif overall_decision in (Decision.REVIEW_REQUIRED, Decision.DEGRADED_REVIEW_REQUIRED):
+                f_decision = "REVIEW_REQUIRED" if f.severity != Severity.LOW else "APPROVED_WITH_WARNINGS"
+            elif overall_decision == Decision.APPROVED_WITH_WARNINGS:
+                f_decision = "APPROVED_WITH_WARNINGS" if f.severity == Severity.LOW else "APPROVED"
             else:
                 f_decision = "APPROVED"
             bound.append(
@@ -528,6 +602,10 @@ class ReviewEngine:
                     source=f.source,
                     confidence=f.confidence,
                     decision=f_decision,
+                    tier=f.tier,
+                    is_test_path=f.is_test_path,
+                    entropy=f.entropy,
+                    rule_id=f.rule_id,
                 )
             )
         return bound

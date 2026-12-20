@@ -18,7 +18,7 @@ from .git_repo import (
     get_diff_python_files,
     is_git_url,
 )
-from .llm import GeminiLLM, UnavailableLLM
+from .llm import DisabledLLM, GeminiLLM, UnavailableLLM
 from .models import Decision, ReviewResult, Severity
 from .reporting import format_result
 from .reporting_pdf import to_pdf_bytes
@@ -94,11 +94,11 @@ def _should_fail(result: ReviewResult, fail_on: str) -> bool:
     if fail_on == "rejected":
         return result.decision == Decision.REJECTED
     if fail_on == "review_required":
-        return result.decision in (Decision.REJECTED, Decision.REVIEW_REQUIRED)
+        return result.decision in (Decision.REJECTED, Decision.REVIEW_REQUIRED, Decision.DEGRADED_REVIEW_REQUIRED)
     if fail_on == "high":
         return any(f.severity == Severity.HIGH for f in result.findings)
     if fail_on == "medium":
-        return result.decision in (Decision.REJECTED, Decision.REVIEW_REQUIRED)
+        return result.decision in (Decision.REJECTED, Decision.REVIEW_REQUIRED, Decision.DEGRADED_REVIEW_REQUIRED)
     return False
 
 
@@ -115,7 +115,7 @@ def run_review(
         except Exception:
             llm = UnavailableLLM()
     else:
-        llm = UnavailableLLM()
+        llm = DisabledLLM()
 
     active_cfg = cfg or SentinelConfig()
     engine = ReviewEngine(

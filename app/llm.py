@@ -40,6 +40,13 @@ class LLMClient(ABC):
         raise NotImplementedError
 
 
+class DisabledLLM(LLMClient):
+    """Sentinel indicating LLM review was intentionally disabled via config/CLI."""
+
+    def review(self, source_bundle: str, additional_context: str = "") -> LLMReview:
+        raise RuntimeError("LLM review is disabled")
+
+
 class UnavailableLLM(LLMClient):
     def review(self, source_bundle: str, additional_context: str = "") -> LLMReview:
         raise TimeoutError("LLM unavailable")

@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from app.llm import MockLLM, parse_llm_payload
-from app.models import Decision, Severity
+from app.models import Decision, LLMStatus, Severity
 from app.reviewer import (
     ReviewEngine,
     MAX_ITERATIONS,
@@ -130,7 +130,8 @@ def test_malformed_llm_is_failure_not_crash(tmp_path):
         [file]
     )
     assert result.llm_available is False
-    assert result.decision == Decision.APPROVED
+    assert result.llm_status == LLMStatus.ERROR
+    assert result.decision == Decision.DEGRADED_REVIEW_REQUIRED
 
 
 def test_agent_revisit_is_bounded(tmp_path):

@@ -14,7 +14,7 @@ from typing import Any
 
 from .config import load_config
 from .git_repo import GitError, GitUnavailableError, acquire_github_archive, acquire_repository, get_diff_python_files, is_git_url
-from .llm import GeminiLLM, UnavailableLLM
+from .llm import DisabledLLM, GeminiLLM, UnavailableLLM
 from .reporting import format_result
 from .reporting_pdf import to_pdf_bytes
 from .reviewer import ReviewEngine, collect_python_files
@@ -139,7 +139,7 @@ def create_app(
         cfg = load_config(search_dir=root_path)
         extra_excl = cfg.exclude_dirs | {e.strip() for e in req.exclude if e.strip()}
 
-        llm: Any = UnavailableLLM()
+        llm: Any = DisabledLLM()
         if req.use_llm and os.getenv("GOOGLE_API_KEY"):
             try:
                 llm = GeminiLLM()
