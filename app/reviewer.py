@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -18,6 +19,177 @@ MAX_ITERATIONS = 2
 DEFAULT_MAX_FILE_BYTES = 1_048_576  # 1 MiB per file
 DEFAULT_MAX_TOTAL_BYTES = 10_485_760  # 10 MiB total review input
 DEFAULT_MAX_FILES = 1000
+DEFAULT_MAX_PROMPT_CHARS = 160_000  # ~40K code tokens hard budget for LLM prompt
+
+_SECURITY_SURFACE_TOKENS = (
+    "@app.route", "@router.", "fastapi", "flask", "django", "starlette",
+    "execute(", "executemany(", "rawsql", "sqlalchemy", "text(",
+    "subprocess", "os.system", "os.popen", "eval(", "exec(", "pickle",
+    "yaml.load", "marshal", "shelve", "tempfile.mktemp",
+    "requests.", "httpx.", "urllib.request", "aiohttp",
+    "jwt", "hashlib", "hmac", "secret", "password", "api_key", "token",
+    "open(", "send_file", "tarfile", "zipfile",
+)
+
+
+def _security_surface_score(rel_file: str, source: str) -> int:
+    lower_path = rel_file.replace("\\", "/").lower()
+    lower_src = source.lower()
+    score = sum(10 for tok in _SECURITY_SURFACE_TOKENS if tok in lower_src)
+    if any(seg in lower_path for seg in ("/tests/", "/test_", "tests/", "migrations/", "/migrations/")):
+        score = max(0, score // 4 - 5)
+    if any(seg in lower_path for seg in ("auth", "login", "security", "api", "route", "view", "db", "sql", "pay")):
+        score += 15
+    return score
+
+
+def _enclosing_ast_slice(source: str, target_line: int, pad: int = 3) -> tuple[int, int, str]:
+    lines = source.splitlines()
+    if not lines:
+        return 1, 1, ""
+    lo = max(1, target_line - pad)
+    hi = min(len(lines), target_line + pad)
+    try:
+        tree = ast.parse(source)
+        best_span: tuple[int, int] | None = None
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                start = getattr(node, "lineno", 0)
+                end = getattr(node, "end_lineno", start)
+                if start <= target_line <= end:
+                    if best_span is None or (end - start) < (best_span[1] - best_span[0]):
+                        best_span = (start, end)
+        if best_span is not None and (best_span[1] - best_span[0]) <= 160:
+            lo = max(1, best_span[0] - 1)
+            hi = min(len(lines), best_span[1])
+    except SyntaxError:
+        pass
+    return lo, hi, "\n".join(lines[lo - 1 : hi])
+
+
+def build_ast_sliced_bundle(
+    file_texts: dict[str, str],
+    static_findings: list[Finding],
+    max_chars: int = DEFAULT_MAX_PROMPT_CHARS,
+) -> tuple[str, bool, int, int]:
+    """
+    Builds a bounded prompt bundle for LLM review.
+    If the full source fits within max_chars, sends full files.
+    Otherwise prioritizes enclosing AST slices around static findings, then
+    highest security-surface-scored files up to max_chars.
+    Returns (bundle, was_sliced, packed_chars, total_raw_chars).
+    """
+    total_raw = sum(len(s) for s in file_texts.values())
+    if total_raw <= max_chars:
+        parts = [
+            f"FILE: {_sanitize_label(rf)}\n<UNTRUSTED_SOURCE>\n{sanitize_source_for_prompt(src)}\n</UNTRUSTED_SOURCE>"
+            for rf, src in file_texts.items()
+        ]
+        return "\n\n".join(parts), False, total_raw, total_raw
+
+    parts: list[str] = []
+    used = 0
+    seen_ranges: set[tuple[str, int, int]] = set()
+    flagged_files: set[str] = set()
+    sev_rank = {Severity.HIGH: 0, Severity.MEDIUM: 1, Severity.LOW: 2}
+
+    # 1. Enclosing AST slices for static findings (HIGH -> MEDIUM -> LOW)
+    for f in sorted(static_findings, key=lambda x: sev_rank.get(x.severity, 3)):
+        src = file_texts.get(f.file)
+        if not src:
+            continue
+        lo, hi, snippet = _enclosing_ast_slice(src, f.line)
+        key = (f.file, lo, hi)
+        if key in seen_ranges:
+            continue
+        seen_ranges.add(key)
+        flagged_files.add(f.file)
+        chunk = (
+            f"FILE: {_sanitize_label(f.file)}:{lo}-{hi} (static:{f.severity.value}:{_sanitize_label(f.finding)})\n"
+            f"<UNTRUSTED_SOURCE>\n{sanitize_source_for_prompt(snippet)}\n</UNTRUSTED_SOURCE>"
+        )
+        if used + len(chunk) > max_chars:
+            break
+        parts.append(chunk)
+        used += len(chunk) + 2
+
+    # 2. Highest security-surface-scored unflagged files
+    candidates = sorted(
+        ((_security_surface_score(rf, src), rf, src) for rf, src in file_texts.items() if rf not in flagged_files),
+        key=lambda t: (-t[0], t[1]),
+    )
+    for score, rf, src in candidates:
+        if score <= 0 and used >= max_chars // 2:
+            break
+        safe_src = sanitize_source_for_prompt(src)
+        chunk = f"FILE: {_sanitize_label(rf)}\n<UNTRUSTED_SOURCE>\n{safe_src}\n</UNTRUSTED_SOURCE>"
+        if used + len(chunk) > max_chars:
+            remaining = max_chars - used
+            if remaining > 500:
+                clipped = safe_src[: remaining - 120]
+                parts.append(f"FILE: {_sanitize_label(rf)} (truncated)\n<UNTRUSTED_SOURCE>\n{clipped}\n</UNTRUSTED_SOURCE>")
+                used += len(clipped) + 120
+            break
+        parts.append(chunk)
+        used += len(chunk) + 2
+
+    return "\n\n".join(parts), True, used, total_raw
+
+
+def build_snippets_map(
+    findings: list[Finding],
+    repo_root: Path | None,
+    *,
+    max_snippets: int = 200,
+    context_lines: int = 5,
+    max_line_chars: int = 160,
+) -> dict[str, dict[str, object]]:
+    """Extracts bounded ±N-line code snippets for findings while source files are on disk."""
+    if repo_root is None:
+        return {}
+    root = repo_root.resolve()
+    snippets: dict[str, dict[str, object]] = {}
+    file_cache: dict[str, list[str]] = {}
+    for f in findings:
+        if len(snippets) >= max_snippets:
+            break
+        key = f"{f.file}:{f.line}"
+        if key in snippets:
+            continue
+        lines = file_cache.get(f.file)
+        if lines is None:
+            try:
+                candidate = (root / f.file).resolve()
+                if not candidate.is_relative_to(root) or not candidate.is_file():
+                    file_cache[f.file] = []
+                    continue
+                lines = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
+                file_cache[f.file] = lines
+            except OSError:
+                file_cache[f.file] = []
+                continue
+        if not lines:
+            continue
+        lo = max(0, f.line - 1 - context_lines)
+        hi = min(len(lines), f.line + context_lines)
+        snippets[key] = {
+            "start": lo + 1,
+            "lines": [ln[:max_line_chars] for ln in lines[lo:hi]],
+        }
+    return snippets
+
+
+def _is_snippet_grounded(snippet: str, file_text: str, cited_line: int, window: int = 2) -> bool:
+    """Checks that a normalized quoted snippet exists within ±window lines of cited_line."""
+    norm_snip = " ".join(snippet.split()).lower()
+    if not norm_snip:
+        return True
+    lines = file_text.splitlines()
+    lo = max(0, cited_line - 1 - window)
+    hi = min(len(lines), cited_line + window)
+    haystack = " ".join(ln.strip() for ln in lines[lo:hi]).lower()
+    haystack = " ".join(haystack.split())
+    return norm_snip in haystack
 EXCLUDED_DIRS = {
     ".git",
     ".venv",
@@ -487,6 +659,12 @@ class ReviewEngine:
                 if f.line > max_line:
                     notes.append(f"Ignored LLM finding at {candidate}:{f.line} (exceeds {max_line} lines).")
                     continue
+                if f.evidence_snippet and candidate in file_texts:
+                    if not _is_snippet_grounded(f.evidence_snippet, file_texts[candidate], f.line, window=2):
+                        notes.append(
+                            f"Ignored ungrounded LLM finding at {candidate}:{f.line} (quoted snippet did not match source ±2 lines)."
+                        )
+                        continue
                 validated.append(
                     Finding(
                         file=candidate,
@@ -498,12 +676,17 @@ class ReviewEngine:
                         source=f.source,
                         confidence=f.confidence,
                         decision=f.decision,
+                        evidence_snippet=f.evidence_snippet,
                     )
                 )
             return validated
 
-        bundle = "\n\n".join(source_parts)
         source_parts.clear()
+        bundle, was_sliced, packed_chars, total_raw_chars = build_ast_sliced_bundle(
+            file_texts,
+            static_findings,
+            max_chars=DEFAULT_MAX_PROMPT_CHARS,
+        )
         llm_findings: list[Finding] = []
         llm_available = False
         llm_status = LLMStatus.DISABLED
@@ -511,6 +694,11 @@ class ReviewEngine:
         iterations = 0
         context = ""
         notes = list(analysis_notes)
+        if was_sliced and not (self.llm is None or isinstance(self.llm, DisabledLLM)):
+            pct = max(0, int(round((1 - packed_chars / max(1, total_raw_chars)) * 100)))
+            notes.append(
+                f"AST-sliced LLM context: packed {packed_chars:,} of {total_raw_chars:,} chars (~{pct}% token reduction)."
+            )
         seen_context_requests: set[str] = set()
 
         if self.llm is None or isinstance(self.llm, DisabledLLM):
