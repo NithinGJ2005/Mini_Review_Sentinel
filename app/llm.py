@@ -73,11 +73,28 @@ class MockLLM(LLMClient):
         return parse_llm_payload(json.dumps(payload))
 
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 MAX_LLM_FINDINGS = 50
 MAX_CONTEXT_QUESTIONS = 5
 MAX_TEXT_LEN = 2000
 MAX_TRANSIENT_RETRIES = 2
+
+
+def _normalize_gemini_model_id(raw: str | None) -> str:
+    """Normalizes a Gemini model ID, stripping whitespace and any leading 'models/' prefix."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return DEFAULT_GEMINI_MODEL
+    if cleaned.lower().startswith("models/"):
+        cleaned = cleaned[7:].strip()
+    return cleaned or DEFAULT_GEMINI_MODEL
+
+
+def _is_model_not_found_error(msg: str) -> bool:
+    lowered = msg.lower()
+    return ("404" in lowered or "not_found" in lowered or "not found" in lowered) and (
+        "model" in lowered or "models/" in lowered
+    )
 
 _TRANSIENT_ERROR_TOKENS = (
     "429",
@@ -120,7 +137,7 @@ class GeminiLLM(LLMClient):
         timeout_seconds: float = 30.0,
         max_retries: int = MAX_TRANSIENT_RETRIES,
     ):
-        self.model_name = model or os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+        self.model_name = _normalize_gemini_model_id(model if model is not None else os.environ.get("GEMINI_MODEL"))
         self.timeout_seconds = timeout_seconds
         self.max_retries = max(0, max_retries)
         key = os.environ.get("GOOGLE_API_KEY")
@@ -216,6 +233,11 @@ class GeminiLLM(LLMClient):
                     time.sleep(backoff)
                     continue
                 logger.warning("Gemini request failed (model=%s): %s", self.model_name, safe_msg)
+                if _is_model_not_found_error(safe_msg):
+                    raise RuntimeError(
+                        f"Gemini model '{self.model_name}' is unavailable or not found (HTTP 404). "
+                        f"Set GEMINI_MODEL to a supported model (default: {DEFAULT_GEMINI_MODEL}). Details: {safe_msg}"
+                    ) from exc
                 if "timeout" in safe_msg.lower() or "deadline exceeded" in safe_msg.lower():
                     raise TimeoutError(safe_msg) from exc
                 raise RuntimeError(safe_msg) from exc
