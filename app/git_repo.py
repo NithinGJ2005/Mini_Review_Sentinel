@@ -313,8 +313,10 @@ def clone_repository(
         ):
             raise GitRepoNotFoundError("Unable to clone repository: repository not found or inaccessible.")
 
-        # Generic clone failure - clean error without traceback
-        err_msg = stderr.splitlines()[-1] if stderr else f"exit code {proc.returncode}"
+        # Generic clone failure - prefer the fatal:/error: diagnostic line over trailing boilerplate.
+        lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
+        fatal_lines = [ln for ln in lines if ln.lower().startswith(("fatal:", "error:"))]
+        err_msg = fatal_lines[-1] if fatal_lines else (lines[-1] if lines else f"exit code {proc.returncode}")
         raise GitCloneError(f"Unable to clone repository: {err_msg}")
 
     return dest_path

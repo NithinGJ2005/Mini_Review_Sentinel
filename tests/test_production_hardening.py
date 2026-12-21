@@ -199,3 +199,159 @@ def test_gemini_does_not_retry_non_transient_auth_error(monkeypatch) -> None:
         llm.review("print('ok')")
     assert calls["n"] == 1
     assert "AIzaSySecretKeyValue" not in str(exc_info.value)
+
+
+def test_hosted_mode_protects_all_data_and_export_endpoints(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("SENTINEL_API_TOKEN", "prod-secret-token-xyz")
+    monkeypatch.setenv("SENTINEL_ALLOWED_HOSTS", "testserver")
+
+    app = create_app(
+        workspace_root=tmp_path,
+        db_path=str(tmp_path / "hosted_all_auth.db"),
+        hosted_mode=True,
+        allow_testclient_host=True,
+    )
+    client = TestClient(app)
+
+    # Health endpoint remains public
+    assert client.get("/api/health").status_code == 200
+
+    rid = "a" * 32
+    for path in (
+        "/api/reviews",
+        f"/api/reviews/{rid}",
+        f"/api/reviews/{rid}/export?format=json",
+        f"/api/reviews/compare?base_id={rid}&head_id={rid}",
+        "/api/jobs/nonexistent/events",
+    ):
+        resp = client.get(path)
+        assert resp.status_code == 401, f"Expected 401 for unauthenticated GET {path}, got {resp.status_code}"
+
+    # Authenticated GET /api/reviews succeeds
+    authed = client.get("/api/reviews", headers={"Authorization": "Bearer prod-secret-token-xyz"})
+    assert authed.status_code == 200
+
+
+def test_hosted_mode_rate_limit_and_async_rejection(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("SENTINEL_API_TOKEN", raising=False)
+    monkeypatch.setenv("SENTINEL_RATE_LIMIT_PER_MIN", "2")
+    monkeypatch.setenv("SENTINEL_ALLOWED_HOSTS", "testserver")
+
+    app = create_app(
+        workspace_root=tmp_path,
+        db_path=str(tmp_path / "hosted_rl.db"),
+        hosted_mode=True,
+        allow_testclient_host=True,
+    )
+    client = TestClient(app)
+
+    # First two requests pass rate limit (rejected by file:// validation -> 400)
+    r1 = client.post("/api/review", json={"target_type": "git_url", "target": "file:///a", "use_llm": False})
+    r2 = client.post("/api/review", json={"target_type": "git_url", "target": "file:///b", "use_llm": False})
+    assert r1.status_code == 400
+    assert r2.status_code == 400
+
+    # Third request hits per-IP sliding-window rate limit -> 429
+    r3 = client.post("/api/review", json={"target_type": "git_url", "target": "file:///c", "use_llm": False})
+    assert r3.status_code == 429
+    assert "Retry-After" in r3.headers
+
+    # async_mode=True in hosted mode returns 400 (with fresh app / fresh bucket)
+    monkeypatch.setenv("SENTINEL_RATE_LIMIT_PER_MIN", "10")
+    app2 = create_app(
+        workspace_root=tmp_path,
+        db_path=str(tmp_path / "hosted_async.db"),
+        hosted_mode=True,
+        allow_testclient_host=True,
+    )
+    client2 = TestClient(app2)
+    r_async = client2.post(
+        "/api/review",
+        json={"target_type": "git_url", "target": "https://github.com/org/repo.git", "async_mode": True, "use_llm": False},
+    )
+    assert r_async.status_code == 400
+    assert "async_mode" in r_async.json()["detail"].lower()
+
+
+def test_ssrf_blocks_mixed_public_and_private_dns_response(monkeypatch) -> None:
+    def _fake_getaddrinfo(_host, _port, proto=0):
+        return [
+            (2, 1, 6, "", ("93.184.216.34", 0)),
+            (2, 1, 6, "", ("10.0.0.42", 0)),
+        ]
+
+    monkeypatch.setattr("app.git_repo.socket.getaddrinfo", _fake_getaddrinfo)
+    with pytest.raises(GitInvalidUrlError):
+        validate_remote_host_ssrf("rebind.example.com")
+
+
+def test_full_mocked_gemini_end_to_end_api_flow(tmp_path, monkeypatch) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "app_sample.py").write_text("def handle(user_id):\n    return user_id\n", encoding="utf-8")
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "AIzaDummyKeyForUnitTestOnly00000000000000")
+    seen_prompts: list[str] = []
+
+    def _fake_init(self, model=None, timeout_seconds=30.0, max_retries=2):
+        self.model_name = model or "gemini-2.5-flash"
+        self.timeout_seconds = timeout_seconds
+        self.max_retries = max_retries
+        self._has_system_instruction = True
+
+    def _fake_call_once(self, prompt: str) -> str:
+        seen_prompts.append(prompt)
+        return json.dumps(
+            {
+                "risk": "MEDIUM",
+                "summary": "Missing authorization check",
+                "needs_context": False,
+                "context_questions": [],
+                "findings": [
+                    {
+                        "file": "app_sample.py",
+                        "line": 1,
+                        "finding": "Missing Authorization Check",
+                        "severity": "MEDIUM",
+                        "evidence": "handle(user_id) returns data without verifying caller ownership",
+                        "recommendation": "Check authenticated caller permissions before returning user data.",
+                        "confidence": 0.72,
+                    },
+                    {
+                        "file": "nonexistent_hallucinated.py",
+                        "line": 1,
+                        "finding": "Hallucinated Issue",
+                        "severity": "HIGH",
+                        "evidence": "does not exist",
+                        "recommendation": "n/a",
+                        "confidence": 0.9,
+                    },
+                ],
+            }
+        )
+
+    monkeypatch.setattr(GeminiLLM, "__init__", _fake_init)
+    monkeypatch.setattr(GeminiLLM, "_call_once", _fake_call_once)
+
+    app = create_app(
+        workspace_root=ws,
+        db_path=str(tmp_path / "e2e_llm.db"),
+        session_token="tok-e2e",
+        allow_testclient_host=True,
+    )
+    client = TestClient(app)
+    resp = client.post(
+        "/api/review",
+        json={"target_type": "local", "target": "app_sample.py", "use_llm": True},
+        headers={"X-Sentinel-Token": "tok-e2e"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(seen_prompts) == 1
+    assert "def handle(user_id):" in seen_prompts[0]
+    assert body["llm_available"] is True
+    assert body["llm_status"] == "COMPLETED"
+    assert body["decision"] == "REVIEW_REQUIRED"
+    assert any(f["finding"] == "Missing Authorization Check" and f["source"] == "llm" for f in body["findings"])
+    assert not any(f["file"] == "nonexistent_hallucinated.py" for f in body["findings"])
+    assert any("nonexistent_hallucinated.py" in n for n in body["notes"])
