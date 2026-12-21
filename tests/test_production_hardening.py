@@ -452,3 +452,130 @@ def test_gemini_404_model_not_found_produces_clear_degraded_diagnostic(tmp_path,
     assert "gemini-old-removed-model" in result.llm_error
     assert "GEMINI_MODEL" in result.llm_error
     assert "gemini-3.5-flash-lite" in result.llm_error
+
+
+def test_hosted_domain_allowlist_and_userinfo_differential_blocked() -> None:
+    with pytest.raises(GitInvalidUrlError):
+        validate_git_url("https://github.com@127.0.0.1/org/repo.git", allow_file_url=False, check_ssrf=False)
+    with pytest.raises(GitInvalidUrlError):
+        validate_git_url("https://evil.example.com/org/repo.git", allow_file_url=False, hosted_allowlist=True)
+    # Allowlisted host passes structural check without DNS
+    validate_git_url("https://github.com/org/repo.git", allow_file_url=False, check_ssrf=False, hosted_allowlist=True)
+
+
+def test_redirect_handler_blocks_disallowed_host() -> None:
+    handler = _SafeRedirectHandler()
+    with pytest.raises(GitInvalidUrlError):
+        handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example.com/archive.zip")
+
+
+def test_zip_bomb_guard_rejects_excessive_compression_ratio(tmp_path) -> None:
+    import zipfile
+    from app.git_repo import GitCloneError, _extract_safe_py_from_zip
+
+    zpath = tmp_path / "bomb.zip"
+    with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("repo/big.py", "a = 1\n" * 50_000)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    with pytest.raises(GitCloneError, match="compression ratio|zip-bomb"):
+        _extract_safe_py_from_zip(zpath, out_dir.resolve(), max_compression_ratio=50.0)
+
+
+def test_ast_sliced_bundle_reduces_large_repo_and_prioritizes_findings() -> None:
+    from app.models import Finding, Severity
+    from app.reviewer import build_ast_sliced_bundle
+
+    file_texts = {
+        "tests/test_noise.py": ("def test_noop():\n    pass\n\n" * 200),
+        "app/auth.py": "def login(u, p):\n    return eval(u)\n",
+        "app/util.py": ("def helper(x):\n    return x + 1\n\n" * 200),
+    }
+    findings = [
+        Finding(
+            file="app/auth.py",
+            line=2,
+            finding="Dangerous use of eval",
+            severity=Severity.HIGH,
+            evidence="eval(u)",
+            recommendation="Remove eval",
+            source="deterministic:ast",
+        )
+    ]
+    bundle, was_sliced, packed_chars, total_raw = build_ast_sliced_bundle(file_texts, findings, max_chars=600)
+    assert was_sliced is True
+    assert packed_chars <= 600
+    assert packed_chars < total_raw
+    assert "app/auth.py" in bundle
+    assert "eval(u)" in bundle
+
+
+def test_llm_substring_grounding_filters_mismatched_snippet(tmp_path) -> None:
+    from app.llm import MockLLM
+    from app.reviewer import ReviewEngine
+
+    sample = tmp_path / "svc.py"
+    sample.write_text("def greet(name):\n    return f'hi {name}'\n", encoding="utf-8")
+
+    mock = MockLLM(
+        [
+            {
+                "risk": "HIGH",
+                "summary": "Mixed grounded and ungrounded",
+                "needs_context": False,
+                "context_questions": [],
+                "findings": [
+                    {
+                        "file": "svc.py",
+                        "line": 2,
+                        "finding": "Hallucinated SQLi",
+                        "severity": "HIGH",
+                        "evidence": "Claims SQL injection",
+                        "evidence_snippet": "cursor.execute(query)",
+                        "recommendation": "Use params",
+                        "confidence": 0.9,
+                    },
+                    {
+                        "file": "svc.py",
+                        "line": 2,
+                        "finding": "Grounded Note",
+                        "severity": "LOW",
+                        "evidence": "Returns raw greeting string",
+                        "evidence_snippet": "return f'hi {name}'",
+                        "recommendation": "Escape if rendered as HTML",
+                        "confidence": 0.6,
+                    },
+                ],
+            }
+        ]
+    )
+    engine = ReviewEngine(mock, db_path=str(tmp_path / "ground.db"))
+    res = engine.review_files([str(sample)], base_dir=str(tmp_path))
+    assert not any(f.finding == "Hallucinated SQLi" for f in res.findings)
+    assert any(f.finding == "Grounded Note" for f in res.findings)
+    assert any("ungrounded" in n.lower() for n in res.notes)
+
+
+def test_build_snippets_map_and_sync_review_response_include_snippets(tmp_path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "vuln.py").write_text("a = 1\nb = 2\neval(user_input)\nc = 3\n", encoding="utf-8")
+
+    app = create_app(
+        workspace_root=ws,
+        db_path=str(tmp_path / "snip.db"),
+        session_token="tok-snip",
+        allow_testclient_host=True,
+    )
+    client = TestClient(app)
+    resp = client.post(
+        "/api/review",
+        json={"target_type": "local", "target": "vuln.py", "use_llm": False},
+        headers={"X-Sentinel-Token": "tok-snip"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "snippets" in body
+    assert "vuln.py:3" in body["snippets"]
+    assert any("eval(user_input)" in ln for ln in body["snippets"]["vuln.py:3"]["lines"])

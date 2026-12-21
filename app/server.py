@@ -18,7 +18,7 @@ from .git_repo import GitError, GitUnavailableError, acquire_github_archive, acq
 from .llm import DisabledLLM, GeminiLLM, UnavailableLLM
 from .reporting import format_result
 from .reporting_pdf import to_pdf_bytes
-from .reviewer import ReviewEngine, collect_python_files
+from .reviewer import ReviewEngine, build_snippets_map, collect_python_files
 from .storage import ReviewStorage
 
 _REVIEW_ID_RE = re.compile(r"^[0-9a-f]{16,64}$")
@@ -259,19 +259,21 @@ def create_app(
         )
 
         _update("acquiring")
+        snippets: dict[str, dict[str, object]] = {}
         if req.target_type == "git_url":
             git_target = req.target.strip()
             if git_target.lower().startswith(("github.com/", "www.github.com/", "gitlab.com/", "bitbucket.org/")):
                 git_target = "https://" + git_target
             if not is_git_url(git_target):
                 raise ValueError("Invalid Git URL")
-            validate_git_url(git_target, allow_file_url=not is_hosted, check_ssrf=is_hosted)
+            validate_git_url(git_target, allow_file_url=not is_hosted, check_ssrf=is_hosted, hosted_allowlist=is_hosted)
             try:
                 with acquire_repository(git_target, ref=req.ref) as (repo_path, base_dir):
                     _update("static_scan")
                     py_files = collect_python_files([str(repo_path)], extra_excluded_dirs=extra_excl)
                     _update("llm_review")
                     result = engine.review_files(py_files, base_dir=str(base_dir) if base_dir else None)
+                    snippets = build_snippets_map(result.findings, base_dir or repo_path)
             except GitUnavailableError:
                 if not is_hosted:
                     raise
@@ -280,6 +282,7 @@ def create_app(
                     py_files = collect_python_files([str(repo_path)], extra_excluded_dirs=extra_excl)
                     _update("llm_review")
                     result = engine.review_files(py_files, base_dir=str(base_dir) if base_dir else None)
+                    snippets = build_snippets_map(result.findings, base_dir or repo_path)
         else:
             if is_hosted and not allow_hosted_local:
                 raise PermissionError("Local path scanning is disabled in hosted mode. Submit a public Git repository URL instead.")
@@ -289,17 +292,21 @@ def create_app(
                 repo_dir = target_path if target_path.is_dir() else target_path.parent
                 py_files = get_diff_python_files(repo_dir, base_ref=req.ref or "HEAD")
                 base_dir_str: str | None = str(repo_dir)
+                snippet_root: Path | None = repo_dir
             else:
                 py_files = collect_python_files([str(target_path)], extra_excluded_dirs=extra_excl)
                 base_dir_str = str(root_path) if root_path is not None else str(target_path if target_path.is_dir() else target_path.parent)
+                snippet_root = Path(base_dir_str)
             _update("llm_review")
             result = engine.review_files(py_files, base_dir=base_dir_str)
+            snippets = build_snippets_map(result.findings, snippet_root)
 
         _update("deciding")
         storage.save_review(result, target=req.target, git_ref=req.ref, file_count=len(py_files))
         _update("complete")
         payload = result.as_dict()
         payload["metadata"] = {"target": req.target, "git_ref": req.ref, "file_count": len(py_files)}
+        payload["snippets"] = snippets
         return payload
 
     @app.get("/api/health")

@@ -41,6 +41,7 @@ class Finding:
     is_test_path: bool = False
     entropy: float = 0.0
     rule_id: str = ""
+    evidence_snippet: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         finding_decision = self.decision

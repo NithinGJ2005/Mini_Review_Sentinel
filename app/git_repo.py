@@ -119,29 +119,64 @@ def validate_remote_host_ssrf(host: str) -> None:
             raise GitInvalidUrlError("Blocked repository host: hostname resolves to a private or internal IP address.")
 
 
+HOSTED_ALLOWED_HOSTS = frozenset({
+    "github.com",
+    "www.github.com",
+    "api.github.com",
+    "codeload.github.com",
+    "raw.githubusercontent.com",
+    "gitlab.com",
+    "bitbucket.org",
+})
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Validates redirect targets to prevent SSRF via HTTP redirects."""
+
+    def __init__(self, allowed_hosts: frozenset[str] | None = HOSTED_ALLOWED_HOSTS) -> None:
+        super().__init__()
+        self._allowed_hosts = allowed_hosts
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         parsed = urlparse(newurl)
         if parsed.scheme != "https":
             raise GitInvalidUrlError("Blocked redirect to non-HTTPS URL.")
-        if parsed.hostname:
-            validate_remote_host_ssrf(parsed.hostname)
+        host = (parsed.hostname or "").strip().lower()
+        if self._allowed_hosts is not None and host not in self._allowed_hosts:
+            raise GitInvalidUrlError("Blocked redirect to disallowed host.")
+        if host:
+            validate_remote_host_ssrf(host)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _safe_urlopen(req: urllib.request.Request, timeout: int):
-    opener = urllib.request.build_opener(_SafeRedirectHandler())
+def _safe_urlopen(req: urllib.request.Request, timeout: int, *, allowed_hosts: frozenset[str] | None = HOSTED_ALLOWED_HOSTS):
+    opener = urllib.request.build_opener(_SafeRedirectHandler(allowed_hosts=allowed_hosts))
     return opener.open(req, timeout=timeout)
 
 
-def validate_git_url(url: str, *, allow_file_url: bool = True, check_ssrf: bool = False) -> None:
+def _github_headers(accept: str | None = None) -> dict[str, str]:
+    headers = {"User-Agent": "Mini-ReviewSentinel/1.0"}
+    if accept:
+        headers["Accept"] = accept
+    gh_token = os.getenv("GITHUB_TOKEN", "").strip()
+    if gh_token:
+        headers["Authorization"] = f"Bearer {gh_token}"
+    return headers
+
+
+def validate_git_url(
+    url: str,
+    *,
+    allow_file_url: bool = True,
+    check_ssrf: bool = False,
+    hosted_allowlist: bool = False,
+) -> None:
     """
     Validates the structure and character safety of a Git repository URL.
     Raises GitInvalidUrlError if the URL is malformed or contains dangerous shell characters.
     When check_ssrf=True, blocks private/loopback/link-local/metadata addresses.
     When allow_file_url=False, rejects file:// repository URLs.
+    When hosted_allowlist=True, restricts remote hosts to HOSTED_ALLOWED_HOSTS.
     """
     url = url.strip()
     # Reject null bytes or line breaks
@@ -168,6 +203,8 @@ def validate_git_url(url: str, *, allow_file_url: bool = True, check_ssrf: bool 
         host, repo = parts[0][4:], parts[1].strip("/")
         if not host or not repo:
             raise GitInvalidUrlError("Unable to clone repository: invalid repository URL.")
+        if hosted_allowlist and host.strip().lower() not in HOSTED_ALLOWED_HOSTS:
+            raise GitInvalidUrlError("Blocked repository host: only allowlisted public Git hosts are permitted in hosted mode.")
         if check_ssrf:
             validate_remote_host_ssrf(host)
         return
@@ -176,10 +213,15 @@ def validate_git_url(url: str, *, allow_file_url: bool = True, check_ssrf: bool 
     if parsed.scheme in ("https", "http", "git", "ssh"):
         if not parsed.netloc:
             raise GitInvalidUrlError("Unable to clone repository: invalid repository URL.")
+        # Reject embedded credentials in userinfo (parser-differential SSRF defense, e.g. github.com@127.0.0.1)
+        if parsed.username or parsed.password:
+            raise GitInvalidUrlError("Unable to clone repository: embedded credentials in URL are not allowed.")
         # Path should contain at least a repository identifier (e.g. /user/repo or /repo)
         path = parsed.path.strip("/")
         if not path:
             raise GitInvalidUrlError("Unable to clone repository: invalid repository URL.")
+        if hosted_allowlist and (parsed.hostname or "").strip().lower() not in HOSTED_ALLOWED_HOSTS:
+            raise GitInvalidUrlError("Blocked repository host: only allowlisted public Git hosts are permitted in hosted mode.")
         if check_ssrf and parsed.hostname:
             validate_remote_host_ssrf(parsed.hostname)
         return
@@ -350,18 +392,63 @@ def acquire_repository(
         yield Path(target), None
 
 
+def _extract_safe_py_from_zip(
+    zip_path: Path,
+    resolved_root: Path,
+    *,
+    max_files: int = 1000,
+    max_file_bytes: int = 2_000_000,
+    max_uncompressed_bytes: int = 100_000_000,
+    max_compression_ratio: float = 100.0,
+) -> int:
+    """Safely extracts .py files from a zipball with strict zip-bomb, symlink, and traversal guards."""
+    extracted = 0
+    total_uncompressed = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir() or not info.filename.endswith(".py"):
+                continue
+            if info.file_size > max_file_bytes:
+                continue
+            if info.compress_size > 0 and (info.file_size / info.compress_size) > max_compression_ratio:
+                raise GitCloneError("Unable to extract GitHub archive: suspicious compression ratio (zip-bomb guard).")
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                continue
+            rel_parts = Path(info.filename).parts
+            if len(rel_parts) <= 1:
+                continue
+            stripped_rel = Path(*rel_parts[1:])
+            dest = (resolved_root / stripped_rel).resolve()
+            if not dest.is_relative_to(resolved_root):
+                continue
+            extracted += 1
+            if extracted > max_files:
+                raise GitCloneError(f"Unable to extract GitHub archive: Python file count exceeds {max_files} limit.")
+            total_uncompressed += info.file_size
+            if total_uncompressed > max_uncompressed_bytes:
+                raise GitCloneError(
+                    f"Unable to extract GitHub archive: uncompressed size exceeds {max_uncompressed_bytes // 1_000_000} MB limit."
+                )
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+    return extracted
+
+
 @contextmanager
 def acquire_github_archive(
     url: str,
     ref: str | None = None,
     max_zip_bytes: int = 60_000_000,
+    max_uncompressed_bytes: int = 100_000_000,
+    max_files: int = 1000,
 ) -> Generator[tuple[Path, Path], None, None]:
     """
     Pure-Python fallback for serverless environments (e.g. Vercel) without the git binary.
-    Uses GitHub's recursive Trees API to fetch only .py files (ignoring large datasets/assets),
-    falling back to zipball streaming if the tree response is truncated.
+    Primary path: single-request streaming zipball (avoids raw.githubusercontent.com throttling).
+    Fallback path: GitHub recursive Trees API fetching only .py files (if zipball fails or exceeds size limit).
     """
-    validate_git_url(url)
+    validate_git_url(url, allow_file_url=False, check_ssrf=True, hosted_allowlist=True)
     parsed = urlparse(url.strip())
     if parsed.scheme != "https" or parsed.netloc.lower() not in {"github.com", "www.github.com"}:
         raise GitUnavailableError("Git executable was not found, and archive fallback only supports https://github.com/ URLs.")
@@ -377,11 +464,53 @@ def acquire_github_archive(
     resolved_root = extract_root.resolve()
 
     try:
-        # 1. Fast path: GitHub Trees API (fetches only .py files, skips multi-GB datasets/images).
+        # 1. Primary fast path: single-request streaming zipball download (1 HTTP request vs N raw fetches).
+        zip_url = f"https://api.github.com/repos/{owner}/{repo}/zipball/{quote(validated_ref, safe='')}"
+        zip_req = urllib.request.Request(zip_url, headers=_github_headers("application/vnd.github+json"))
+        zip_path = Path(temp_dir) / "archive.zip"
+        zip_err: Exception | None = None
+        total_read = 0
+        try:
+            with _safe_urlopen(zip_req, timeout=25) as resp, open(zip_path, "wb") as zout:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if total_read > max_zip_bytes:
+                        raise GitCloneError(
+                            f"Unable to download GitHub archive: repository exceeds {max_zip_bytes // 1_000_000} MB serverless limit."
+                        )
+                    zout.write(chunk)
+            _extract_safe_py_from_zip(
+                zip_path,
+                resolved_root,
+                max_files=max_files,
+                max_uncompressed_bytes=max_uncompressed_bytes,
+            )
+            zip_path.unlink(missing_ok=True)
+            yield extract_root, extract_root
+            return
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise GitRepoNotFoundError("Unable to clone repository: repository not found or inaccessible.") from exc
+            zip_err = exc
+        except GitInvalidUrlError:
+            raise
+        except GitCloneError as exc:
+            if "zip-bomb" in str(exc):
+                raise
+            zip_err = exc
+        except Exception as exc:
+            zip_err = exc
+        finally:
+            zip_path.unlink(missing_ok=True)
+
+        # 2. Fallback: GitHub Trees API (useful when repo archive exceeds 60 MB due to large non-Python assets).
         tree_url = f"https://api.github.com/repos/{owner}/{repo}/git/trees/{quote(validated_ref, safe='')}?recursive=1"
         tree_req = urllib.request.Request(
             tree_url,
-            headers={"User-Agent": "Mini-ReviewSentinel/1.0", "Accept": "application/vnd.github+json"},
+            headers=_github_headers("application/vnd.github+json"),
         )
         tree_data = None
         try:
@@ -410,7 +539,7 @@ def acquire_github_archive(
                 if not dest.is_relative_to(resolved_root):
                     return
                 raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{quote(validated_ref, safe='')}/{quote(rel_str, safe='/')}"
-                r = urllib.request.Request(raw_url, headers={"User-Agent": "Mini-ReviewSentinel/1.0"})
+                r = urllib.request.Request(raw_url, headers=_github_headers())
                 with _safe_urlopen(r, timeout=15) as resp:
                     data = resp.read(1_048_577)
                 if len(data) <= 1_048_576:
@@ -423,51 +552,7 @@ def acquire_github_archive(
             yield extract_root, extract_root
             return
 
-        # 2. Fallback: stream zipball to /tmp and extract only .py files.
-        zip_url = f"https://api.github.com/repos/{owner}/{repo}/zipball/{quote(validated_ref, safe='')}"
-        req = urllib.request.Request(zip_url, headers={"User-Agent": "Mini-ReviewSentinel/1.0"})
-        zip_path = Path(temp_dir) / "archive.zip"
-        total_read = 0
-        try:
-            with _safe_urlopen(req, timeout=25) as resp, open(zip_path, "wb") as zout:
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    total_read += len(chunk)
-                    if total_read > max_zip_bytes:
-                        raise GitCloneError(
-                            f"Unable to download GitHub archive: repository exceeds {max_zip_bytes // 1_000_000} MB serverless limit."
-                        )
-                    zout.write(chunk)
-        except urllib.error.HTTPError as exc:
-            if exc.code in (404, 403):
-                raise GitRepoNotFoundError("Unable to clone repository: repository not found or inaccessible.") from exc
-            raise GitCloneError(f"Unable to download GitHub archive: HTTP {exc.code}") from exc
-        except GitCloneError:
-            raise
-        except Exception as exc:
-            raise GitCloneError(f"Unable to download GitHub archive: {exc}") from exc
-
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            for info in zf.infolist():
-                if info.is_dir() or not info.filename.endswith(".py"):
-                    continue
-                if info.file_size > 2_000_000:
-                    continue
-                if (info.external_attr >> 16) & 0o170000 == 0o120000:
-                    continue
-                rel_parts = Path(info.filename).parts
-                if len(rel_parts) <= 1:
-                    continue
-                stripped_rel = Path(*rel_parts[1:])
-                dest = (resolved_root / stripped_rel).resolve()
-                if not dest.is_relative_to(resolved_root):
-                    continue
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(info, "r") as src, open(dest, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-        zip_path.unlink(missing_ok=True)
+        raise GitCloneError(f"Unable to download GitHub archive: {zip_err or 'fallback unavailable'}")
         yield extract_root, extract_root
     finally:
         safe_rmtree(temp_dir)

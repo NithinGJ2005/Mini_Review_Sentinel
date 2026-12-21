@@ -42,7 +42,14 @@ async function initHealth() {
       llmBox.disabled = true;
       llmLabel.title = "Set GOOGLE_API_KEY in environment to enable Gemini contextual review (sends selected snippets to Google's API)";
     } else {
-      llmLabel.title = "Enabling Gemini sends selected source-code snippets to Google's external API for contextual analysis";
+      llmLabel.title = "Enabling Gemini sends selected code slices to Google's API. Note: Gemini Free Tier prompts may be used to improve Google's products; Paid Tier prompts are not.";
+    }
+    if (data.hosted) {
+      const hNote = document.getElementById("history-ephemeral-note");
+      if (hNote) {
+        hNote.classList.remove("hidden");
+        hNote.textContent = "Hosted demo note: review history uses ephemeral serverless storage and may reset between instances or cold starts. Use the CLI or self-hosted mode for persistent history.";
+      }
     }
     if (data.hosted && data.local_scan_enabled === false) {
       const modeSel = document.getElementById("target-type");
