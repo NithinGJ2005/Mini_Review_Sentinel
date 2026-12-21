@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.git_repo import GitInvalidUrlError, _SafeRedirectHandler, validate_git_url, validate_remote_host_ssrf
-from app.llm import GeminiLLM, _is_transient_llm_error, _sanitize_error_message
+from app.llm import DEFAULT_GEMINI_MODEL, GeminiLLM, _is_transient_llm_error, _normalize_gemini_model_id, _sanitize_error_message
 from app.server import create_app
 
 
@@ -150,7 +150,7 @@ def test_gemini_retries_transient_error_then_succeeds(monkeypatch) -> None:
     monkeypatch.setattr("app.llm.time.sleep", lambda _s: None)
 
     llm = GeminiLLM.__new__(GeminiLLM)
-    llm.model_name = "gemini-2.5-flash"
+    llm.model_name = DEFAULT_GEMINI_MODEL
     llm.timeout_seconds = 5.0
     llm.max_retries = 2
     llm._has_system_instruction = True
@@ -183,7 +183,7 @@ def test_gemini_does_not_retry_non_transient_auth_error(monkeypatch) -> None:
     monkeypatch.setattr("app.llm.time.sleep", lambda _s: None)
 
     llm = GeminiLLM.__new__(GeminiLLM)
-    llm.model_name = "gemini-2.5-flash"
+    llm.model_name = DEFAULT_GEMINI_MODEL
     llm.timeout_seconds = 5.0
     llm.max_retries = 2
     llm._has_system_instruction = True
@@ -294,7 +294,7 @@ def test_full_mocked_gemini_end_to_end_api_flow(tmp_path, monkeypatch) -> None:
     seen_prompts: list[str] = []
 
     def _fake_init(self, model=None, timeout_seconds=30.0, max_retries=2):
-        self.model_name = model or "gemini-2.5-flash"
+        self.model_name = model or DEFAULT_GEMINI_MODEL
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
         self._has_system_instruction = True
@@ -355,3 +355,100 @@ def test_full_mocked_gemini_end_to_end_api_flow(tmp_path, monkeypatch) -> None:
     assert any(f["finding"] == "Missing Authorization Check" and f["source"] == "llm" for f in body["findings"])
     assert not any(f["file"] == "nonexistent_hallucinated.py" for f in body["findings"])
     assert any("nonexistent_hallucinated.py" in n for n in body["notes"])
+
+
+def test_gemini_default_model_and_env_override_normalization(monkeypatch) -> None:
+    assert DEFAULT_GEMINI_MODEL == "gemini-3.5-flash-lite"
+    assert _normalize_gemini_model_id(None) == "gemini-3.5-flash-lite"
+    assert _normalize_gemini_model_id("") == "gemini-3.5-flash-lite"
+    assert _normalize_gemini_model_id("  models/gemini-3.5-flash-lite  ") == "gemini-3.5-flash-lite"
+    assert _normalize_gemini_model_id("gemini-custom-preview") == "gemini-custom-preview"
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "AIzaDummyKeyForUnitTestOnly00000000000000")
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    llm_default = GeminiLLM()
+    assert llm_default.model_name == "gemini-3.5-flash-lite"
+
+    monkeypatch.setenv("GEMINI_MODEL", "models/gemini-2.5-pro")
+    llm_override = GeminiLLM()
+    assert llm_override.model_name == "gemini-2.5-pro"
+
+
+def test_gemini_ga_sdk_receives_normalized_model_id(monkeypatch) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "AIzaDummyKeyForUnitTestOnly00000000000000")
+    monkeypatch.setenv("GEMINI_MODEL", "models/gemini-3.5-flash-lite")
+
+    captured: dict[str, object] = {}
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            captured["model"] = model
+            captured["contents"] = contents
+            return type(
+                "_Resp",
+                (),
+                {
+                    "text": json.dumps(
+                        {
+                            "risk": "LOW",
+                            "summary": "OK",
+                            "needs_context": False,
+                            "context_questions": [],
+                            "findings": [],
+                        }
+                    )
+                },
+            )()
+
+    class _FakeClient:
+        models = _FakeModels()
+
+    class _FakeTypes:
+        @staticmethod
+        def GenerateContentConfig(**kwargs):
+            return kwargs
+
+        @staticmethod
+        def HttpOptions(**kwargs):
+            return kwargs
+
+    llm = GeminiLLM()
+    llm._use_ga_sdk = True
+    llm._genai_types = _FakeTypes()
+    llm.client = _FakeClient()
+    review = llm.review("x = 1\n")
+    assert captured["model"] == "gemini-3.5-flash-lite"
+    assert review.risk.value == "LOW"
+
+
+def test_gemini_404_model_not_found_produces_clear_degraded_diagnostic(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "AIzaDummyKeyForUnitTestOnly00000000000000")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-old-removed-model")
+    monkeypatch.setattr("app.llm.time.sleep", lambda _s: None)
+
+    calls = {"n": 0}
+
+    llm = GeminiLLM()
+
+    def _fake_call_once(_prompt: str) -> str:
+        calls["n"] += 1
+        raise RuntimeError("404 NOT_FOUND: models/gemini-old-removed-model is not found for API version v1beta")
+
+    llm._call_once = _fake_call_once  # type: ignore[method-assign]
+
+    sample = tmp_path / "clean.py"
+    sample.write_text("x = 1\n", encoding="utf-8")
+
+    from app.reviewer import ReviewEngine
+
+    engine = ReviewEngine(llm, db_path=str(tmp_path / "model404.db"))
+    result = engine.review_files([str(sample)], base_dir=str(tmp_path))
+
+    assert calls["n"] == 1  # No wasteful retries on 404
+    assert result.llm_available is False
+    assert result.llm_status.value == "ERROR"
+    assert result.decision.value == "DEGRADED_REVIEW_REQUIRED"
+    assert result.llm_error is not None
+    assert "gemini-old-removed-model" in result.llm_error
+    assert "GEMINI_MODEL" in result.llm_error
+    assert "gemini-3.5-flash-lite" in result.llm_error
