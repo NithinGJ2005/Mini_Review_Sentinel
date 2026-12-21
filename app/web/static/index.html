@@ -84,7 +84,7 @@
           </label>
 
           <div class="form-actions">
-            <label class="toggle-wrap" id="llm-toggle-label">
+            <label class="toggle-wrap" id="llm-toggle-label" title="Enabling Gemini sends selected source-code snippets to Google's external API.">
               <input id="use-llm" type="checkbox" class="toggle-input" checked>
               <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
               <span class="toggle-text">Gemini Contextual Review</span>
@@ -115,6 +115,7 @@
       <div id="dashboard" class="hidden">
         <div id="verdict-banner" class="verdict-banner"></div>
         <div id="kpi-grid" class="kpi-strip"></div>
+        <div id="decision-notes" class="box hidden"></div>
 
         <div class="grid-2">
           <div class="box">

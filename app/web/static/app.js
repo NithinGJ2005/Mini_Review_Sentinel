@@ -40,7 +40,21 @@ async function initHealth() {
     if (!data.llm_configured) {
       llmBox.checked = false;
       llmBox.disabled = true;
-      llmLabel.title = "Set GOOGLE_API_KEY in .env to enable Gemini contextual review";
+      llmLabel.title = "Set GOOGLE_API_KEY in environment to enable Gemini contextual review (sends selected snippets to Google's API)";
+    } else {
+      llmLabel.title = "Enabling Gemini sends selected source-code snippets to Google's external API for contextual analysis";
+    }
+    if (data.hosted && data.local_scan_enabled === false) {
+      const modeSel = document.getElementById("target-type");
+      const targetInput = document.getElementById("target-input");
+      for (const opt of modeSel.options) {
+        if (opt.value === "local" || opt.value === "diff") {
+          opt.disabled = true;
+          opt.textContent = `${opt.textContent.replace(" (local only)", "")} (local only)`;
+        }
+      }
+      modeSel.value = "git_url";
+      targetInput.placeholder = "https://github.com/org/repo.git (hosted mode supports public Git URLs)";
     }
   } catch {
     dot.classList.add("offline");
@@ -203,7 +217,12 @@ function renderDashboard(rev) {
   }
 
   const staticKpi = makeKpi("Static Risk", rev.static_risk, `sev-${rev.static_risk}`);
-  const llmVal = rev.llm_available ? rev.llm_risk : "OFF / N/A";
+  const llmStatus = rev.llm_status || (rev.llm_available ? "COMPLETED" : "DISABLED");
+  const llmVal = rev.llm_available
+    ? rev.llm_risk
+    : llmStatus === "DISABLED"
+      ? "OFF (Static-Only)"
+      : `${llmStatus}`;
   const llmKpi = makeKpi("LLM Risk", llmVal, rev.llm_available ? `sev-${rev.llm_risk}` : "kpi-muted");
 
   const statusKpi = el("div", "kpi");
@@ -222,6 +241,26 @@ function renderDashboard(rev) {
   );
 
   renderSvgChart(stacked);
+
+  const notesBox = document.getElementById("decision-notes");
+  if (notesBox) {
+    const notes = Array.isArray(rev.notes) ? rev.notes.filter(Boolean) : [];
+    if (notes.length) {
+      notesBox.classList.remove("hidden");
+      const head = el("div", "section-head");
+      head.appendChild(el("h2", "section-title", "Decision Rationale & Coverage Notes"));
+      const modeTag = rev.llm_available ? "Static + LLM" : `Static-Only (${llmStatus})`;
+      head.appendChild(el("span", "section-hint", modeTag));
+      const ul = el("ul", "notes-list");
+      for (const n of notes.slice(0, 12)) {
+        ul.appendChild(el("li", "", n));
+      }
+      notesBox.replaceChildren(head, ul);
+    } else {
+      notesBox.classList.add("hidden");
+      notesBox.replaceChildren();
+    }
+  }
 
   const tbody = document.getElementById("top-files-body");
   tbody.replaceChildren();

@@ -9,11 +9,12 @@ import re
 import secrets
 import tempfile
 import threading
+import time
 import uuid
 from typing import Any
 
 from .config import load_config
-from .git_repo import GitError, GitUnavailableError, acquire_github_archive, acquire_repository, get_diff_python_files, is_git_url
+from .git_repo import GitError, GitUnavailableError, acquire_github_archive, acquire_repository, get_diff_python_files, is_git_url, validate_git_url
 from .llm import DisabledLLM, GeminiLLM, UnavailableLLM
 from .reporting import format_result
 from .reporting_pdf import to_pdf_bytes
@@ -79,25 +80,62 @@ def create_app(
     effective_db = str(Path(tempfile.gettempdir()) / "review_history.db") if (is_hosted or not os.access(".", os.W_OK)) and db_path == "review_history.db" else db_path
     root_path: Path | None = Path(workspace_root).resolve() if workspace_root is not None else None
     token = session_token or secrets.token_urlsafe(32)
+    hosted_api_token = os.getenv("SENTINEL_API_TOKEN", "").strip()
+    allow_hosted_local = os.getenv("SENTINEL_ALLOW_HOSTED_LOCAL", "").strip() == "1"
+    configured_origins = {
+        o.strip().rstrip("/")
+        for o in os.getenv("SENTINEL_ALLOWED_ORIGINS", "").split(",")
+        if o.strip()
+    }
+    configured_hosts = {
+        h.strip().lower()
+        for h in os.getenv("SENTINEL_ALLOWED_HOSTS", "").split(",")
+        if h.strip()
+    }
     storage = ReviewStorage(db_path=effective_db)
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
     if allow_testclient_host:
         allowed_hosts.add("testserver")
     vercel_url = os.getenv("VERCEL_URL")
     if vercel_url:
-        allowed_hosts.add(vercel_url)
+        allowed_hosts.add(vercel_url.lower())
+    allowed_hosts |= configured_hosts
 
     jobs: dict[str, dict[str, Any]] = {}
     jobs_lock = threading.Lock()
+    _MAX_JOBS = 100
+    _JOB_TTL_SECONDS = 600
     scan_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sentinel_scan")
     scan_semaphore = asyncio.Semaphore(2)
+
+    def _prune_jobs() -> None:
+        now = time.time()
+        with jobs_lock:
+            expired = [
+                jid
+                for jid, j in jobs.items()
+                if j.get("done") and (now - j.get("updated_at", now)) > _JOB_TTL_SECONDS
+            ]
+            for jid in expired:
+                jobs.pop(jid, None)
+            if len(jobs) > _MAX_JOBS:
+                done_jobs = sorted(
+                    ((j.get("updated_at", 0.0), jid) for jid, j in jobs.items() if j.get("done")),
+                )
+                for _, jid in done_jobs[: max(0, len(jobs) - _MAX_JOBS)]:
+                    jobs.pop(jid, None)
 
     app = FastAPI(title="Mini ReviewSentinel UI", version="1.0.0")
 
     def _is_allowed_host(host: str) -> bool:
+        h = host.strip().lower()
+        if not h:
+            return False
         if is_hosted:
-            return bool(host)
-        return host in allowed_hosts
+            if configured_hosts:
+                return h in allowed_hosts
+            return True
+        return h in allowed_hosts
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next: Any) -> Response:
@@ -111,21 +149,40 @@ def create_app(
 
         if request.method == "POST":
             origin = request.headers.get("origin")
-            allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
-            if is_hosted and host:
-                allowed_origins.update({f"https://{host}", f"http://{host}"})
-            if origin and origin not in allowed_origins:
+            if is_hosted:
+                if configured_origins:
+                    allowed_origins = set(configured_origins)
+                elif host:
+                    allowed_origins = {f"https://{host}", f"http://{host}"}
+                else:
+                    allowed_origins = set()
+            else:
+                allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+            if origin and origin.rstrip("/") not in allowed_origins:
                 return JSONResponse({"detail": "Forbidden Origin"}, status_code=403)
             if not is_hosted:
                 hdr_tok = request.headers.get("x-sentinel-token")
                 cookie_tok = request.cookies.get("sentinel_session")
-                if hdr_tok != token and cookie_tok != token:
+                if not secrets.compare_digest(hdr_tok or "", token) and not secrets.compare_digest(cookie_tok or "", token):
                     return JSONResponse({"detail": "Missing or invalid session token"}, status_code=403)
+            elif hosted_api_token:
+                hdr_tok = request.headers.get("x-sentinel-token") or ""
+                auth_hdr = request.headers.get("authorization") or ""
+                bearer_tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+                if not (
+                    secrets.compare_digest(hdr_tok, hosted_api_token)
+                    or secrets.compare_digest(bearer_tok, hosted_api_token)
+                ):
+                    return JSONResponse({"detail": "Missing or invalid API token"}, status_code=401)
 
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = _CSP_HEADER
         response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
+        fwd_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if request.url.scheme == "https" or fwd_proto == "https":
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         return response
 
     def _execute_scan(req: ReviewRequest, job_id: str | None = None) -> dict[str, Any]:
@@ -135,6 +192,7 @@ def create_app(
                     if job_id in jobs:
                         jobs[job_id]["stages"].append(stage)
                         jobs[job_id]["stage"] = stage
+                        jobs[job_id]["updated_at"] = time.time()
 
         cfg = load_config(search_dir=root_path)
         extra_excl = cfg.exclude_dirs | {e.strip() for e in req.exclude if e.strip()}
@@ -161,6 +219,7 @@ def create_app(
                 git_target = "https://" + git_target
             if not is_git_url(git_target):
                 raise ValueError("Invalid Git URL")
+            validate_git_url(git_target, allow_file_url=not is_hosted, check_ssrf=is_hosted)
             try:
                 with acquire_repository(git_target, ref=req.ref) as (repo_path, base_dir):
                     _update("static_scan")
@@ -176,6 +235,8 @@ def create_app(
                     _update("llm_review")
                     result = engine.review_files(py_files, base_dir=str(base_dir) if base_dir else None)
         else:
+            if is_hosted and not allow_hosted_local:
+                raise PermissionError("Local path scanning is disabled in hosted mode. Submit a public Git repository URL instead.")
             target_path = resolve_workspace_target(req.target, root_path)
             _update("static_scan")
             if req.diff_only:
@@ -203,15 +264,25 @@ def create_app(
             "llm_configured": bool(os.getenv("GOOGLE_API_KEY")),
             "pdf_available": _pdf_available(),
             "hosted": is_hosted,
+            "auth_required": bool(is_hosted and hosted_api_token),
+            "local_scan_enabled": (not is_hosted) or allow_hosted_local,
             "workspace_root": str(root_path) if root_path is not None else "unrestricted (local loopback)",
         }
 
     @app.post("/api/review")
     async def start_review(req: ReviewRequest) -> JSONResponse:
         if req.async_mode:
+            _prune_jobs()
             job_id = uuid.uuid4().hex
             with jobs_lock:
-                jobs[job_id] = {"stage": "queued", "stages": ["queued"], "done": False, "result": None, "error": None}
+                jobs[job_id] = {
+                    "stage": "queued",
+                    "stages": ["queued"],
+                    "done": False,
+                    "result": None,
+                    "error": None,
+                    "updated_at": time.time(),
+                }
 
             async def _async_runner() -> None:
                 async with scan_semaphore:
@@ -221,10 +292,12 @@ def create_app(
                         with jobs_lock:
                             jobs[job_id]["result"] = res_dict
                             jobs[job_id]["done"] = True
+                            jobs[job_id]["updated_at"] = time.time()
                     except Exception as exc:
                         with jobs_lock:
                             jobs[job_id]["error"] = str(exc)
                             jobs[job_id]["done"] = True
+                            jobs[job_id]["updated_at"] = time.time()
 
             asyncio.create_task(_async_runner())
             return JSONResponse({"job_id": job_id, "stream_url": f"/api/jobs/{job_id}/events"}, status_code=202)

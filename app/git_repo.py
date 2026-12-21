@@ -3,10 +3,12 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
@@ -64,10 +66,82 @@ def is_git_url(target: str) -> bool:
     return False
 
 
-def validate_git_url(url: str) -> None:
+def _is_unsafe_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Returns True if an IP address is loopback, private, link-local, metadata, multicast, reserved, or unspecified."""
+    if ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_link_local:
+        return True
+    if ip_obj.is_multicast or ip_obj.is_reserved or ip_obj.is_unspecified:
+        return True
+    # Also guard IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1)
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return _is_unsafe_ip(ip_obj.ipv4_mapped)
+    return False
+
+
+def validate_remote_host_ssrf(host: str) -> None:
+    """
+    Validates that a remote hostname/IP does not resolve to private, loopback,
+    link-local (e.g. cloud metadata 169.254.169.254), or reserved address spaces.
+    """
+    cleaned = host.strip().strip("[]").lower()
+    if not cleaned:
+        raise GitInvalidUrlError("Unable to clone repository: invalid repository host.")
+
+    if cleaned in {"localhost", "localhost.localdomain", "metadata.google.internal"}:
+        raise GitInvalidUrlError("Blocked repository host: local or internal hosts are not allowed.")
+
+    # Direct IP literal check
+    try:
+        ip_obj = ipaddress.ip_address(cleaned)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if _is_unsafe_ip(ip_obj):
+            raise GitInvalidUrlError("Blocked repository host: private, loopback, or internal IP addresses are not allowed.")
+        return
+
+    # DNS resolution check (if resolvable right now)
+    try:
+        addr_infos = socket.getaddrinfo(cleaned, None, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        # Unresolvable hostnames will fail cleanly during clone/fetch
+        return
+    for info in addr_infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_str = sockaddr[0]
+        try:
+            resolved_ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if _is_unsafe_ip(resolved_ip):
+            raise GitInvalidUrlError("Blocked repository host: hostname resolves to a private or internal IP address.")
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validates redirect targets to prevent SSRF via HTTP redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urlparse(newurl)
+        if parsed.scheme != "https":
+            raise GitInvalidUrlError("Blocked redirect to non-HTTPS URL.")
+        if parsed.hostname:
+            validate_remote_host_ssrf(parsed.hostname)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _safe_urlopen(req: urllib.request.Request, timeout: int):
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
+def validate_git_url(url: str, *, allow_file_url: bool = True, check_ssrf: bool = False) -> None:
     """
     Validates the structure and character safety of a Git repository URL.
     Raises GitInvalidUrlError if the URL is malformed or contains dangerous shell characters.
+    When check_ssrf=True, blocks private/loopback/link-local/metadata addresses.
+    When allow_file_url=False, rejects file:// repository URLs.
     """
     url = url.strip()
     # Reject null bytes or line breaks
@@ -75,6 +149,8 @@ def validate_git_url(url: str) -> None:
         raise GitInvalidUrlError("Unable to clone repository: invalid repository URL.")
 
     if url.startswith("file://"):
+        if not allow_file_url:
+            raise GitInvalidUrlError("Unable to clone repository: file:// URLs are not allowed.")
         # file:// URLs represent local repositories (e.g. in tests or local workflows)
         path_part = url[7:]
         if not path_part.strip("/"):
@@ -92,6 +168,8 @@ def validate_git_url(url: str) -> None:
         host, repo = parts[0][4:], parts[1].strip("/")
         if not host or not repo:
             raise GitInvalidUrlError("Unable to clone repository: invalid repository URL.")
+        if check_ssrf:
+            validate_remote_host_ssrf(host)
         return
 
     parsed = urlparse(url)
@@ -102,6 +180,8 @@ def validate_git_url(url: str) -> None:
         path = parsed.path.strip("/")
         if not path:
             raise GitInvalidUrlError("Unable to clone repository: invalid repository URL.")
+        if check_ssrf and parsed.hostname:
+            validate_remote_host_ssrf(parsed.hostname)
         return
 
     raise GitInvalidUrlError("Unable to clone repository: invalid repository URL.")
@@ -303,11 +383,13 @@ def acquire_github_archive(
         )
         tree_data = None
         try:
-            with urllib.request.urlopen(tree_req, timeout=15) as resp:
+            with _safe_urlopen(tree_req, timeout=15) as resp:
                 tree_data = json.loads(resp.read(5_000_000).decode("utf-8"))
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 raise GitRepoNotFoundError("Unable to clone repository: repository not found or inaccessible.") from exc
+        except GitInvalidUrlError:
+            raise
         except Exception:
             tree_data = None
 
@@ -327,7 +409,7 @@ def acquire_github_archive(
                     return
                 raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{quote(validated_ref, safe='')}/{quote(rel_str, safe='/')}"
                 r = urllib.request.Request(raw_url, headers={"User-Agent": "Mini-ReviewSentinel/1.0"})
-                with urllib.request.urlopen(r, timeout=15) as resp:
+                with _safe_urlopen(r, timeout=15) as resp:
                     data = resp.read(1_048_577)
                 if len(data) <= 1_048_576:
                     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -345,7 +427,7 @@ def acquire_github_archive(
         zip_path = Path(temp_dir) / "archive.zip"
         total_read = 0
         try:
-            with urllib.request.urlopen(req, timeout=25) as resp, open(zip_path, "wb") as zout:
+            with _safe_urlopen(req, timeout=25) as resp, open(zip_path, "wb") as zout:
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
