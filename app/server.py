@@ -82,6 +82,12 @@ def create_app(
     token = session_token or secrets.token_urlsafe(32)
     hosted_api_token = os.getenv("SENTINEL_API_TOKEN", "").strip()
     allow_hosted_local = os.getenv("SENTINEL_ALLOW_HOSTED_LOCAL", "").strip() == "1"
+    try:
+        rate_limit_per_min = max(1, int(os.getenv("SENTINEL_RATE_LIMIT_PER_MIN", "20")))
+    except ValueError:
+        rate_limit_per_min = 20
+    rate_buckets: dict[str, list[float]] = {}
+    rate_lock = threading.Lock()
     configured_origins = {
         o.strip().rstrip("/")
         for o in os.getenv("SENTINEL_ALLOWED_ORIGINS", "").split(",")
@@ -127,6 +133,38 @@ def create_app(
 
     app = FastAPI(title="Mini ReviewSentinel UI", version="1.0.0")
 
+    def _check_hosted_token(request: Request) -> bool:
+        if not (is_hosted and hosted_api_token):
+            return True
+        hdr_tok = request.headers.get("x-sentinel-token") or ""
+        auth_hdr = request.headers.get("authorization") or ""
+        bearer_tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        cookie_tok = request.cookies.get("sentinel_session") or ""
+        return (
+            secrets.compare_digest(hdr_tok, hosted_api_token)
+            or secrets.compare_digest(bearer_tok, hosted_api_token)
+            or secrets.compare_digest(cookie_tok, hosted_api_token)
+        )
+
+    def _check_rate_limit(client_key: str) -> int | None:
+        """Returns Retry-After seconds if rate-limited, otherwise None."""
+        now = time.time()
+        window_start = now - 60.0
+        with rate_lock:
+            hits = [ts for ts in rate_buckets.get(client_key, []) if ts > window_start]
+            if len(hits) >= rate_limit_per_min:
+                retry_after = max(1, int(60 - (now - hits[0])) + 1)
+                rate_buckets[client_key] = hits
+                return retry_after
+            hits.append(now)
+            rate_buckets[client_key] = hits
+            # Opportunistic cleanup so bucket map stays bounded
+            if len(rate_buckets) > 1000:
+                stale = [k for k, v in rate_buckets.items() if not v or v[-1] <= window_start]
+                for k in stale:
+                    rate_buckets.pop(k, None)
+        return None
+
     def _is_allowed_host(host: str) -> bool:
         h = host.strip().lower()
         if not h:
@@ -147,6 +185,13 @@ def create_app(
         if sec_fetch == "cross-site":
             return JSONResponse({"detail": "Cross-site requests are forbidden"}, status_code=403)
 
+        path = request.url.path
+        is_protected_api = path.startswith("/api/review") or path.startswith("/api/jobs/")
+
+        if is_hosted and hosted_api_token and is_protected_api:
+            if not _check_hosted_token(request):
+                return JSONResponse({"detail": "Missing or invalid API token"}, status_code=401)
+
         if request.method == "POST":
             origin = request.headers.get("origin")
             if is_hosted:
@@ -165,15 +210,16 @@ def create_app(
                 cookie_tok = request.cookies.get("sentinel_session")
                 if not secrets.compare_digest(hdr_tok or "", token) and not secrets.compare_digest(cookie_tok or "", token):
                     return JSONResponse({"detail": "Missing or invalid session token"}, status_code=403)
-            elif hosted_api_token:
-                hdr_tok = request.headers.get("x-sentinel-token") or ""
-                auth_hdr = request.headers.get("authorization") or ""
-                bearer_tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
-                if not (
-                    secrets.compare_digest(hdr_tok, hosted_api_token)
-                    or secrets.compare_digest(bearer_tok, hosted_api_token)
-                ):
-                    return JSONResponse({"detail": "Missing or invalid API token"}, status_code=401)
+            elif path == "/api/review":
+                fwd_for = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+                client_ip = fwd_for or (request.client.host if request.client else "unknown")
+                retry_after = _check_rate_limit(client_ip)
+                if retry_after is not None:
+                    return JSONResponse(
+                        {"detail": "Rate limit exceeded. Please retry shortly."},
+                        status_code=429,
+                        headers={"Retry-After": str(retry_after)},
+                    )
 
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = _CSP_HEADER
@@ -272,6 +318,11 @@ def create_app(
     @app.post("/api/review")
     async def start_review(req: ReviewRequest) -> JSONResponse:
         if req.async_mode:
+            if is_hosted:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Asynchronous SSE jobs are not supported in stateless hosted mode; set async_mode=false.",
+                )
             _prune_jobs()
             job_id = uuid.uuid4().hex
             with jobs_lock:

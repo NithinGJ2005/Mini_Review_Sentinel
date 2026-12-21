@@ -481,11 +481,11 @@ class ReviewEngine:
                     if bname in basename_map and bname not in ambiguous_basenames:
                         candidate = basename_map[bname]
                     else:
-                        analysis_notes.append(f"Ignored LLM finding for unsubmitted file '{f.file}'.")
+                        notes.append(f"Ignored LLM finding for unsubmitted file '{f.file}'.")
                         continue
                 max_line = submitted_files[candidate]
                 if f.line > max_line:
-                    analysis_notes.append(f"Ignored LLM finding at {candidate}:{f.line} (exceeds {max_line} lines).")
+                    notes.append(f"Ignored LLM finding at {candidate}:{f.line} (exceeds {max_line} lines).")
                     continue
                 validated.append(
                     Finding(
