@@ -579,3 +579,59 @@ def test_build_snippets_map_and_sync_review_response_include_snippets(tmp_path) 
     assert "snippets" in body
     assert "vuln.py:3" in body["snippets"]
     assert any("eval(user_input)" in ln for ln in body["snippets"]["vuln.py:3"]["lines"])
+
+
+def test_cross_site_top_level_navigation_allowed_but_api_and_post_blocked(tmp_path) -> None:
+    app = create_app(
+        workspace_root=tmp_path,
+        db_path=str(tmp_path / "nav.db"),
+        hosted_mode=True,
+        allow_testclient_host=True,
+    )
+    client = TestClient(app)
+
+    # Clicking link from GitHub README / About / LinkedIn sends cross-site + navigate + document
+    nav = client.get(
+        "/",
+        headers={
+            "Sec-Fetch-Site": "cross-site",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "document",
+        },
+    )
+    assert nav.status_code == 200
+    assert "Mini ReviewSentinel" in nav.text
+
+    # Cross-site /api/* GET still blocked
+    api_get = client.get(
+        "/api/health",
+        headers={
+            "Sec-Fetch-Site": "cross-site",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "document",
+        },
+    )
+    assert api_get.status_code == 403
+
+    # Cross-site POST still blocked
+    api_post = client.post(
+        "/api/review",
+        json={"target_type": "git_url", "target": "https://github.com/org/repo.git", "use_llm": False},
+        headers={
+            "Sec-Fetch-Site": "cross-site",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Dest": "empty",
+        },
+    )
+    assert api_post.status_code == 403
+
+    # Cross-site iframe/embed on "/" still blocked
+    iframe = client.get(
+        "/",
+        headers={
+            "Sec-Fetch-Site": "cross-site",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "iframe",
+        },
+    )
+    assert iframe.status_code == 403

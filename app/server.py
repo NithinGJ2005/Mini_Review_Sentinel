@@ -181,11 +181,18 @@ def create_app(
         if not _is_allowed_host(host):
             return JSONResponse({"detail": "Forbidden Host header"}, status_code=403)
 
-        sec_fetch = request.headers.get("sec-fetch-site", "").lower()
-        if sec_fetch == "cross-site":
-            return JSONResponse({"detail": "Cross-site requests are forbidden"}, status_code=403)
-
         path = request.url.path
+        sec_fetch = request.headers.get("sec-fetch-site", "").lower()
+        sec_mode = request.headers.get("sec-fetch-mode", "").lower()
+        sec_dest = request.headers.get("sec-fetch-dest", "").lower()
+        is_safe_top_level_nav = (
+            request.method in ("GET", "HEAD")
+            and not path.startswith("/api/")
+            and sec_mode == "navigate"
+            and sec_dest == "document"
+        )
+        if sec_fetch == "cross-site" and not is_safe_top_level_nav:
+            return JSONResponse({"detail": "Cross-site requests are forbidden"}, status_code=403)
         is_protected_api = path.startswith("/api/review") or path.startswith("/api/jobs/")
 
         if is_hosted and hosted_api_token and is_protected_api:
