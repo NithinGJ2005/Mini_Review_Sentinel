@@ -24,9 +24,13 @@ Mini ReviewSentinel pairs reproducible static analysis (Python AST, branch-sensi
 
 ## Screenshots
 
-| Scan & Dashboard | Findings Explorer | History & Diff |
-|---|---|---|
-| ![Scan and Dashboard](ui_1_scan_dashboard.png) | ![Findings Explorer](ui_2_findings_explorer.png) | ![History and Diff](ui_3_history_diff.png) |
+| Scan & Dashboard | Report Breakdown & Exports |
+|---|---|
+| ![Scan and Dashboard](ui_1_scan_dashboard.png) | ![Report Breakdown and Exports](ui_4_dashboard_details.png) |
+
+| Findings Explorer | History & Diff |
+|---|---|
+| ![Findings Explorer](ui_2_findings_explorer.png) | ![History and Diff](ui_3_history_diff.png) |
 
 ---
 
